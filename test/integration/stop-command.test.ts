@@ -36,7 +36,44 @@ describe('shared Stop command', () => {
     runtime('win32', programFiles);
     expect(stopCommand(script)).toBe(manual);
     const spaced = script.replace('Users', 'User Profiles');
-    expect(stopCommand(spaced)).toBe(`"${programFiles}" "${spaced}"`);
+    const quoted = '"C:/Program Files/nodejs/node.exe" "C:/User Profiles/x/.recall/bin/stop-hook.js"';
+    expect(stopCommand(spaced)).toBe(quoted);
+    expect(stopCommand(spaced, undefined, 'powershell')).toBe('& ' + quoted);
+  });
+
+  it.each(["O'Brien", 'a&b', 'User Name'])('round-trips %s paths in every Windows shell', profile => {
+    runtime('win32', pinned);
+    dir = mkdtempSync(join(tmpdir(), 'stop-command-'));
+    const target = `C:/Users/${profile}/.recall/bin/stop-hook.js`;
+    for (const shell of ['bash', 'powershell', 'cmd'] as const) {
+      const file = join(dir, shell + '.json');
+      const install = () => shell === 'cmd' ? editGeminiHook(file, target) : mergeStopHook(file, target, shell);
+      expect(install().changed).toBe(true);
+      const bytes = readFileSync(file, 'utf8');
+      const config = JSON.parse(bytes);
+      const cmd = config.recall?.Stop[0] ?? config.hooks.Stop[0].hooks[0];
+      expect(cmd.command).toBe((shell === 'powershell' ? '& ' : '') + `"C:/tools/node.exe" "${target}"`);
+      expect(install().changed).toBe(false);
+      expect(readFileSync(file, 'utf8')).toBe(bytes);
+      expect((shell === 'cmd' ? editGeminiHook(file) : removeStopHook(file)).changed).toBe(true);
+      expect(readFileSync(file, 'utf8')).not.toContain('stop-hook.js');
+    }
+  });
+
+  it('finds a user-placed command, removes managed duplicates and preserves timeouts and siblings', () => {
+    dir = mkdtempSync(join(tmpdir(), 'gemini-stop-'));
+    const file = join(dir, 'hooks.json');
+    const cmd = { type: 'command', command: 'node /old/.recall/bin/stop-hook.js' };
+    const keep = { type: 'command', command: 'keep' };
+    const config = { custom: { Stop: [{ ...cmd, timeout: 55 }] }, recall: { Stop: [cmd, keep, cmd] } };
+    writeFileSync(file, '\uFEFF// comment\n' + JSON.stringify(config));
+    expect(editGeminiHook(file, '/new/.recall/bin/stop-hook.js').changed).toBe(true);
+    const updated = JSON.parse(readFileSync(file, 'utf8'));
+    expect(updated.custom.Stop[0].timeout).toBe(55);
+    expect(updated.recall.Stop).toEqual([keep]);
+    expect(editGeminiHook(file, '/new/.recall/bin/stop-hook.js').changed).toBe(false);
+    editGeminiHook(file);
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ custom: {}, recall: { Stop: [keep] } });
   });
 
   it('keeps POSIX quoting even when both paths have no spaces', () => {
@@ -83,7 +120,7 @@ describe('shared Stop command', () => {
     const file = geminiHooksPath();
     mkdirSync(dirname(file), { recursive: true });
     const config = (command: string) => JSON.stringify({
-      recall: { Stop: [{ type: 'command', command, timeout: 10 }] }, other: { Stop: [] },
+      recall: { Stop: [{ type: 'command', command, timeout: 30 }] }, other: { Stop: [] },
     });
     runtime('win32', pinned);
     vi.spyOn(paths, 'binDir').mockReturnValue(String.raw`C:\Users\x\.recall\bin`);

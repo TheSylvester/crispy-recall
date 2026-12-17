@@ -39,7 +39,7 @@ import type { CodexRekeyResult } from './codex-rekey-migration.js';
 import { buildManifest, buildSatelliteManifest, renderManifest } from './manifest.js';
 import { runGpuPhase, type GpuPhaseResult, type GpuProbeArgs, type OffloadProbeResult } from './gpu.js';
 import {
-  mergeStopHook, removeStopHook, backupFile, mergeStatusLine, removeStatusLine,
+  mergeStopHook, removeStopHook, mergeStatusLine, removeStatusLine,
   ensureCleanupPeriodDays, writeFileAtomic,
 } from './settings-merge.js';
 import { detectStatusline, renderStatuslineSuggestion } from './statusline-suggest.js';
@@ -47,6 +47,7 @@ import {
   writeStatuslineConfig, clearStatuslineConfig, readConfig,
   readSatelliteConfig, writeSatelliteConfig, satelliteTokenPath,
 } from './config.js';
+import { writeSkill } from './skill.js';
 import { stableNodePath } from './stable-node.js';
 import {
   classifyUpgrade, snapshotDb, handleIntegrity, backfillAlreadyRunning, migrationReportLine,
@@ -139,64 +140,22 @@ export function defaultDistDir(): string {
   return __dirname;
 }
 
-/** Resolve the SKILL.md template across bundled + source layouts. */
-function resolveTemplatePath(explicit?: string): string {
-  if (explicit && existsSync(explicit)) return explicit;
-  const here = __dirname;
-  const candidates = [
-    join(here, 'SKILL.md.template'),               // bundled: copied next to recall.js
-    join(here, '..', 'skill', 'SKILL.md.template'), // dist/ sibling skill/
-    join(here, '..', '..', 'skill', 'SKILL.md.template'), // source: src/installer/
-  ];
-  for (const c of candidates) if (existsSync(c)) return c;
-  return candidates[candidates.length - 1]!;
-}
-
-/** The directly-runnable command the skill body uses (NOT a bare path).
- *  Pins the installing Node via stableNodePath — same ABI-lock reasoning as the
- *  Stop hook command (settings-merge.ts): the CLI bundle loads the ABI-locked
- *  better_sqlite3.node and must run under the Node it was built for, but pinned
- *  to the upgrade-stable shim (not the Cellar path brew upgrade deletes). Both
- *  paths are quoted (spaces in ~/.recall / user home). */
-function recallBinCommand(): string {
-  return `"${stableNodePath()}" "${join(binDir(), 'recall.js')}"`;
-}
-
-// ---------------------------------------------------------------------------
-// Filesystem-edit helpers
-// ---------------------------------------------------------------------------
-
-/** Write the recall skill from the template with $RECALL_BIN substituted. */
-function writeSkill(targetPath: string, templatePath: string, runnable: string, marker = ''): boolean {
-  const template = readFileSync(templatePath, 'utf-8');
-  const body = template.replaceAll('$RECALL_BIN', runnable) + (marker ? `\n${marker}\n` : '');
-  mkdirSync(dirname(targetPath), { recursive: true });
-  if (existsSync(targetPath)) {
-    if (readFileSync(targetPath, 'utf-8') === body) return false;
-    backupFile(targetPath);
-  }
-  writeFileSync(targetPath, body);
-  return true;
-}
-
 function installIntegrations(report: PreflightReport, selected: Set<string>, opts: InstallOptions, filesWritten: string[]) {
-  const runnable = recallBinCommand();
-  const templatePath = resolveTemplatePath(opts.templatePath);
   const hookScript = join(binDir(), 'stop-hook.js');
 
   if (selected.has('skill')) {
-    if (writeSkill(claudeRecallSkillPath(), templatePath, runnable)) filesWritten.push(claudeRecallSkillPath());
+    if (writeSkill(claudeRecallSkillPath(), opts.templatePath)) filesWritten.push(claudeRecallSkillPath());
   }
   if (selected.has('stop-hook')) {
     const r = mergeStopHook(claudeSettingsPath(), hookScript);
     if (r.changed) filesWritten.push(claudeSettingsPath());
   }
   if (report.codex && selected.has('codex-hook')) {
-    const r = mergeStopHook(codexHooksPath(), hookScript);
+    const r = mergeStopHook(codexHooksPath(), hookScript, 'powershell');
     if (r.changed) filesWritten.push(codexHooksPath());
   }
   if (report.codex && selected.has('codex-skill')) {
-    if (writeSkill(codexRecallSkillPath(), templatePath, runnable)) filesWritten.push(codexRecallSkillPath());
+    if (writeSkill(codexRecallSkillPath(), opts.templatePath)) filesWritten.push(codexRecallSkillPath());
   }
   if (selected.has('claudemd')) {
     const r = applyNudge(claudeMdPath());
@@ -209,7 +168,7 @@ function installIntegrations(report: PreflightReport, selected: Set<string>, opt
   if (report.gemini) {
     const { hooks, skillFile } = report.gemini.paths;
     if (selected.has('gemini-hook') && editGeminiHook(hooks, hookScript).changed) filesWritten.push(hooks);
-    if (selected.has('gemini-skill') && writeSkill(skillFile, templatePath, runnable, GEMINI_SKILL_MARKER)) {
+    if (selected.has('gemini-skill') && writeSkill(skillFile, opts.templatePath, GEMINI_SKILL_MARKER)) {
       filesWritten.push(skillFile);
     }
   }
@@ -470,6 +429,7 @@ export async function runInstall(opts: InstallOptions = {}): Promise<InstallResu
 
   // ---- 0. Pre-flight ----
   const report = await runPreflight({
+    templatePath: opts.templatePath,
     ...(opts.offline ? { offline: true } : {}),
     ...(opts.gpuDetect ? { gpuDetect: opts.gpuDetect } : {}),
   });
@@ -831,6 +791,10 @@ export async function runInstall(opts: InstallOptions = {}): Promise<InstallResu
     } catch { /* advisory only — never block an install */ }
 
     // ---- 7. Harness filesystem edits (LAST) ----
+    // Merge into the original Gemini groups so quiescing doesn't discard
+    // a user-selected timeout, group name or disabled command.
+    const originalGemini = hookFileBackups.get(geminiHooksPath());
+    if (originalGemini != null) writeFileAtomic(geminiHooksPath(), originalGemini);
     installIntegrations(report, selected, opts, filesWritten);
     // statusLine (opt-in, Claude-only): write ONLY into an empty slot; for a
     // foreign status line print both options and change nothing.
@@ -1067,7 +1031,7 @@ async function runSatelliteInstall(
   const hubUrl = (opts.hub ?? existing?.hubUrl ?? '').replace(/\/+$/, '');
   const token = resolveHubToken(opts, existing, hubUrl);
 
-  const report = await runPreflight({ satellite: { hubUrl, token } });
+  const report = await runPreflight({ templatePath: opts.templatePath, satellite: { hubUrl, token } });
   const bail = (): InstallResult => ({
     mode: 'satellite', aborted: true, report, selected: [], gpu: SATELLITE_GPU, filesWritten: [],
   });

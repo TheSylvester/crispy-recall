@@ -12,7 +12,8 @@
  * @module installer/preflight
  */
 
-import { inspectGemini, type GeminiStatus } from './gemini.js';
+import { skillBody } from './skill.js';
+import { GEMINI_SKILL_MARKER, inspectGemini, type GeminiStatus } from './gemini.js';
 import {
   existsSync, readFileSync, writeFileSync, accessSync, unlinkSync,
   constants as fsConstants, statfsSync, mkdirSync, statSync,
@@ -55,6 +56,7 @@ export type PreflightReport = {
 };
 
 export interface PreflightOptions {
+  templatePath?: string;
   offline?: boolean;
   /** Injectable GPU detect for tests (forwarded to detectGpu). */
   gpuDetect?: () => Promise<boolean>;
@@ -618,8 +620,16 @@ export async function runPreflight(opts: PreflightOptions = {}): Promise<Preflig
       gemini.ok = false;
       report.failures.push({ check: 'gemini.hooks', severity: 'FAIL', message: `Check JSON format and write access for ${hooks}.` });
     }
-    if (gemini.skill) report.warnings.push({ check: 'gemini.skill', severity: 'WARN',
-      message: `Existing skill at ${skillFile} will be backed up before replacement if different.` });
+    if (gemini.skill) {
+      try {
+        if (readFileSync(skillFile, 'utf8') !== skillBody(opts.templatePath, GEMINI_SKILL_MARKER)) {
+          report.warnings.push({ check: 'gemini.skill', severity: 'WARN',
+            message: `Existing skill at ${skillFile} will be backed up before replacement.` });
+        }
+      } catch {
+        report.failures.push({ check: 'gemini.skill', severity: 'FAIL', message: `Cannot compare ${skillFile} with the skill template.` });
+      }
+    }
   }
 
   const node = sat ? checkSatelliteNode(opts.nodeVersion) : checkNode(opts.nodeVersion);

@@ -48,9 +48,13 @@ export function runUninstall(opts: UninstallOptions = {}): UninstallResult {
     removed.push(skill);
   }
   const hooks = geminiHooksPath();
-  const result = editGeminiHook(hooks);
-  if (result.changed) removed.push(hooks);
-  if (result.backup) process.stderr.write(`Hook backup: ${result.backup}\n`);
+  try {
+    const result = editGeminiHook(hooks);
+    if (result.changed) removed.push(hooks);
+    if (result.backup) process.stderr.write(`Hook backup: ${result.backup}\n`);
+  } catch (err) {
+    process.stderr.write(`Warning: could not remove Gemini hook from ${hooks}: ${err}\n`);
+  }
 
   // CLAUDE.md / AGENTS.md nudge.
   if (removeNudge(claudeMdPath()).changed) removed.push(claudeMdPath());

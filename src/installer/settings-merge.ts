@@ -78,7 +78,8 @@ function detectIndent(raw: string): string | number {
 }
 
 /** Tolerant parse: strict JSON first, then a minimal comment-strip fallback. */
-function parseTolerant(raw: string): SettingsShape {
+export function parseTolerant(raw: string): SettingsShape {
+  raw = raw.replace(/^\uFEFF/, '');
   try {
     return JSON.parse(raw) as SettingsShape;
   } catch {
@@ -104,10 +105,12 @@ export function serialize(obj: SettingsShape, raw: string | null): string {
  * Shell wrappers and commands that merely mention our script belong to users. */
 export function isRecallCommand(cmd: string | undefined): boolean {
   if (typeof cmd !== 'string') return false;
-  const m = /^\s*(?:"([^"\r\n]+)"|([^\s"'`;|&<>$()]+))\s+(?:"([^"\r\n]+)"|([^\s"'`;|&<>$()]+))\s*$/.exec(cmd);
+  const m = /^\s*(?:&\s+)?(?:"([^"\r\n]+)"|([^\s"'`;|&<>$()]+))\s+(?:"([^"\r\n]+)"|([^\s"'`;|&<>$()]+))\s*$/.exec(cmd);
   if (!m) return false;
   const executable = (m[1] ?? m[2]!).replace(/\\/g, '/').split('/').pop();
-  const script = (m[3] ?? m[4]!).replaceAll('\\', '/');
+  const token = m[3] ?? m[4]!;
+  const script = (process.platform === 'win32' && !token.includes('\\\\')
+    ? token.replace(/[\\`]([$`])/g, '$1') : token).replaceAll('\\', '/');
   if (!/^node(?:\.exe)?$/i.test(executable ?? '')) return false;
   return script.endsWith('/stop-hook.js') &&
     (/(^|\/)\.recall\//.test(script) || script === join(binDir(), 'stop-hook.js').replaceAll('\\', '/'));
@@ -123,18 +126,26 @@ function findRecallEntry(arr: HookEntry[]): { entry: HookEntry; cmd: HookCommand
   return null;
 }
 
-/**
- * Prefer the installing Node for SQLite ABI compatibility. PowerShell treats a
- * quoted executable as a string. For space-free Windows scripts use a command
- * all three shells can run, preserving an existing PATH-based fix on reinstall.
- */
-export function stopCommand(script: string, current?: string): string {
+type WindowsShell = 'bash' | 'cmd' | 'powershell';
+
+/** Pin the installing Node where possible, preserving a working PATH override.
+ * PowerShell needs the call operator before a quoted executable. */
+export function stopCommand(script: string, current?: string, shell: WindowsShell = 'bash'): string {
   const node = stableNodePath();
-  if (process.platform !== 'win32' || /\s/.test(script)) return `"${node}" "${script}"`;
+  if (process.platform !== 'win32') return `"${node}" "${script}"`;
   const path = script.replaceAll('\\', '/');
-  const unpinned = `node ${path}`;
-  if (/\s/.test(node) || current === unpinned) return unpinned;
-  return `${node.replaceAll('\\', '/')} ${path}`;
+  const exe = node.replaceAll('\\', '/');
+  const safe = /^[A-Za-z0-9:/._-]+$/;
+  if (safe.test(path)) {
+    const unpinned = `node ${path}`;
+    if (current === unpinned || /\s/.test(exe)) return unpinned;
+    if (safe.test(exe)) return `${exe} ${path}`;
+  }
+  const quote = (token: string) => {
+    const escape = shell === 'powershell' ? '`' : shell === 'bash' ? '\\' : '';
+    return '"' + token.replace(/[$`]/g, c => escape + c) + '"';
+  };
+  return `${shell === 'powershell' ? '& ' : ''}${quote(exe)} ${quote(path)}`;
 }
 
 function makeEntry(command: string): HookEntry {
@@ -150,7 +161,7 @@ function makeEntry(command: string): HookEntry {
  * Idempotent; auto-heals a stale recall path in place. Creates the file if
  * absent. `hookScriptPath` is the absolute path to the staged stop-hook.js.
  */
-export function mergeStopHook(filePath: string, hookScriptPath: string): MergeResult {
+export function mergeStopHook(filePath: string, hookScriptPath: string, shell: WindowsShell = 'bash'): MergeResult {
   const exists = existsSync(filePath);
   const raw = exists ? readFileSync(filePath, 'utf-8') : null;
   const obj: SettingsShape = raw && raw.trim().length > 0 ? parseTolerant(raw) : {};
@@ -161,7 +172,7 @@ export function mergeStopHook(filePath: string, hookScriptPath: string): MergeRe
   for (const name of HOOK_ARRAYS) {
     const arr = Array.isArray(obj.hooks[name]) ? obj.hooks[name]! : [];
     const found = findRecallEntry(arr);
-    const desiredCommand = stopCommand(hookScriptPath, found?.cmd.command);
+    const desiredCommand = stopCommand(hookScriptPath, found?.cmd.command, shell);
     if (!found) {
       // Not ours to own → add our own direct entry. A user wrapper that happens
       // to run the same invocation (`sh -c 'notify; "<node>" "<hook>"'`) will

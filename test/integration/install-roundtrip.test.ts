@@ -20,7 +20,8 @@ import { runInstall } from '../../src/installer/install.js';
 import { runUninstall } from '../../src/installer/uninstall.js';
 import { geminiHooksPath, geminiSkillPath, editGeminiHook, inspectGemini } from '../../src/installer/gemini.js';
 import { dirname } from 'node:path';
-import { readConfig } from '../../src/installer/config.js';
+import { runPreflight } from '../../src/installer/preflight.js';
+import { readConfig, satelliteTokenPath } from '../../src/installer/config.js';
 
 // Metal is included in the Apple Silicon binary; only NVIDIA detection is injected.
 const expectedEmbedderMode = platform() === 'darwin' && arch() === 'arm64' ? 'gpu' : 'cpu';
@@ -147,9 +148,12 @@ describe('install-roundtrip', () => {
     expect(inspectGemini()?.status).toBe('disabled');
     const hooks = JSON.parse(readFileSync(geminiHooksPath(), 'utf8'));
     expect(hooks.herdr.Stop[0].command).toBe('keep');
-    expect(hooks.recall.Stop).toEqual([{ type: 'command', command: stopCommand(join(binDir(), 'stop-hook.js')), timeout: 10 }]);
+    expect(hooks.recall.Stop).toEqual([{ type: 'command', command: stopCommand(join(binDir(), 'stop-hook.js')), timeout: 30 }]);
     expect(editGeminiHook(geminiHooksPath(), join(binDir(), 'stop-hook.js')).changed).toBe(false);
     expect(readFileSync(geminiSkillPath(), 'utf8')).toContain('Antigravity CLI');
+    expect(res.report.warnings.some(w => w.check === 'gemini.skill')).toBe(true);
+    const report = await runPreflight({ offline: true, gpuDetect: async () => false });
+    expect(report.warnings.some(w => w.check === 'gemini.skill')).toBe(false);
     const skillDir = dirname(geminiSkillPath());
     const backup = readdirSync(skillDir).find(f => f.startsWith('SKILL.md.bak.'))!;
     expect(readdirSync(dirname(geminiHooksPath())).some(f => f.startsWith('hooks.json.bak.'))).toBe(true);
@@ -187,4 +191,16 @@ describe('install-roundtrip', () => {
     expect(readConfig()?.embedder?.mode).toBe(expectedEmbedderMode);
     expect(un.purged).toBe(false);
   }, 30_000);
+
+  it('warns on invalid Gemini config and still removes the satellite token', () => {
+    writeFileSync(geminiHooksPath(), '{bad');
+    writeFileSync(satelliteTokenPath(), 'test');
+    const warn = vi.spyOn(process.stderr, 'write');
+    try {
+      runUninstall();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('could not remove Gemini hook'));
+      expect(readFileSync(geminiHooksPath(), 'utf8')).toBe('{bad');
+      expect(existsSync(satelliteTokenPath())).toBe(false);
+    } finally { warn.mockRestore(); }
+  });
 });
