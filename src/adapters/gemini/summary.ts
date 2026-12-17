@@ -1,7 +1,6 @@
 import { statSync } from 'node:fs';
-import type { TranscriptEvidence } from '../../recall/transcript-layout.js';
+import type { EvidenceQuery, TranscriptEvidence } from '../../recall/transcript-layout.js';
 import { resolve } from 'node:path';
-import { openReadonlyDb } from '../../db.js';
 
 function firstWorkspace(value: unknown): string | undefined {
   if (typeof value !== 'string') return;
@@ -25,28 +24,6 @@ function stamp(path: string): string {
 
 const query = 'SELECT workspace_uris, parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?';
 
-/** Satellites stage no native addon. Use built-in SQLite where available,
- * falling back to the Stop payload alone on older runtimes. */
-function satelliteRow(path: string, id: string) {
-  const sqlite = process.getBuiltinModule?.('node:sqlite') as {
-    DatabaseSync: new (file: string, opts: { readOnly: true }) => {
-      prepare(sql: string): { get(id: string): Record<string, unknown> | undefined };
-      close(): void;
-    };
-  } | undefined;
-  if (!sqlite) return;
-  const db = new sqlite.DatabaseSync(path, { readOnly: true });
-  try { return db.prepare(query).get(id); } finally { db.close(); }
-}
-
-function localRow(path: string, id: string) {
-  const db = openReadonlyDb(path);
-  try {
-    db.exec('PRAGMA busy_timeout = 0');
-    return db.get(query, [id]);
-  } finally { db.close(); }
-}
-
 export const geminiEvidence = {
   version(file: string): string {
     const path = summaryPath(file);
@@ -54,11 +31,11 @@ export const geminiEvidence = {
     return stamp(path) + '/' + stamp(path + '-wal');
   },
 
-  read(file: string, id: string, satellite = false): TranscriptEvidence {
+  read(file: string, id: string, queryRow: EvidenceQuery): TranscriptEvidence {
     const path = summaryPath(file);
     try {
       if (!statSync(path, { throwIfNoEntry: false })) return { status: 'missing' };
-      const row = satellite ? satelliteRow(path, id) : localRow(path, id);
+      const row = queryRow(path, query, id);
       if (!row) return { status: 'missing' };
       const parent = row.parent_conversation_id;
       return {

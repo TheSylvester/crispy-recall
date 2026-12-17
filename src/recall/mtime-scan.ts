@@ -27,7 +27,7 @@ import { getDb } from '../db.js';
 import { dbPath } from '../paths.js';
 import { transcriptRoots } from './transcript-roots.js';
 import { log } from '../log.js';
-import { ingestSessionMessages } from './message-ingest.js';
+import { ingestSessionMessages, queryLocalEvidence } from './message-ingest.js';
 
 interface WatermarkRow {
   transcript_path: string;
@@ -121,7 +121,7 @@ export async function mtimeScan(opts?: MtimeScanOptions): Promise<ScanResult> {
         // failures too — otherwise the watermark would advance past a file that
         // never actually ingested, marking a corrupt transcript permanently
         // clean (it would only be retried if its mtime/size later changed).
-        const evidence = local?.read(file, sessionId);
+        const evidence = local?.read(file, sessionId, queryLocalEvidence);
         const ingestResult = await ingestSessionMessages(sessionId, file, vendor, evidence ? { evidence } : undefined);
         if (ingestResult.error) {
           result.failed++;

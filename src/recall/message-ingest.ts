@@ -42,7 +42,7 @@ import type {
 } from './message-store.js';
 import { classifySession, type HookContext } from './session-classifier.js';
 import { DOC_PREFIX, EMBED_VERSION, buildEmbedText } from './embed-config.js';
-import { getDb } from '../db.js';
+import { getDb, openReadonlyDb } from '../db.js';
 import { dbPath } from '../paths.js';
 import { normalizePath } from '../url-path-resolver.js';
 import { deriveProjectKey, upgradeLocalPathKey, wslUncToPosix } from './project-key.js';
@@ -182,6 +182,14 @@ function entriesCwd(entries: TranscriptEntry[]): string | undefined {
   return undefined;
 }
 
+export function queryLocalEvidence(path: string, sql: string, id: string) {
+  const db = openReadonlyDb(path);
+  try {
+    db.exec('PRAGMA busy_timeout = 0');
+    return db.get(sql, [id]);
+  } finally { db.close(); }
+}
+
 /**
  * Ingest a session's messages into the message-level recall index.
  *
@@ -213,7 +221,7 @@ export async function ingestSessionMessages(
   const sidecar = mirrored ? readMirrorMeta(transcriptPath) : null;
   const hook = options?.hook ?? (layout.evidence ? sidecar?.hook : undefined);
   // Mirrors carry their own evidence. Never consult a hub-local summary.
-  const evidence = mirrored ? sidecar : options?.evidence ?? layout.evidence?.read(transcriptPath, sessionId);
+  const evidence = mirrored ? sidecar : options?.evidence ?? layout.evidence?.read(transcriptPath, sessionId, queryLocalEvidence);
   const classification = classifySession({
     parentEvidence: layout.evidence ? evidence?.parent : undefined,
     sessionId,

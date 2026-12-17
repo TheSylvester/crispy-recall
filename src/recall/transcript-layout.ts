@@ -8,6 +8,10 @@ export interface TranscriptEvidence {
   status: 'found' | 'missing' | 'failed';
 }
 
+// Inject SQLite access so importing layouts on an addon-free satellite
+// never pulls the local database driver into the push bundle.
+export type EvidenceQuery = (path: string, sql: string, id: string) => Record<string, unknown> | undefined;
+
 interface Layout {
   prefix: string;
   pattern: string;
@@ -16,7 +20,7 @@ interface Layout {
   conversationId?: (path: string) => string | undefined;
   strictRelPath?: (rel: string) => boolean;
   evidence?: {
-    read(file: string, id: string, satellite?: boolean): TranscriptEvidence;
+    read(file: string, id: string, query: EvidenceQuery): TranscriptEvidence;
     version(file: string): string;
   };
   optionalOnOldHub?: boolean;

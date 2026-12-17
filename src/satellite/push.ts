@@ -629,6 +629,20 @@ async function sendManifestBatch(
   return { kind: 'ok', fullSweepDue: body.fullSweepDue === true, ...(refused ? { refused } : {}) };
 }
 
+/** Satellites stage no native addon. Use built-in SQLite where available,
+ * falling back to the Stop payload alone on older runtimes. */
+function querySatelliteEvidence(path: string, sql: string, id: string) {
+  const sqlite = process.getBuiltinModule?.('node:sqlite') as {
+    DatabaseSync: new (file: string, opts: { readOnly: true }) => {
+      prepare(sql: string): { get(id: string): Record<string, unknown> | undefined };
+      close(): void;
+    };
+  } | undefined;
+  if (!sqlite) return;
+  const db = new sqlite.DatabaseSync(path, { readOnly: true });
+  try { return db.prepare(sql).get(id); } finally { db.close(); }
+}
+
 async function pushFile(
   ctx: Ctx,
   vr: VendorRoot,
@@ -652,7 +666,7 @@ async function pushFile(
 
   const layout = layouts[vr.vendor];
   const id = layout.conversationId?.(local.rel);
-  const evidence = id && local.named ? layout.evidence?.read(local.abs, id, true) : undefined;
+  const evidence = id && local.named ? layout.evidence?.read(local.abs, id, querySatelliteEvidence) : undefined;
   const cwd = (layout.cwdInTranscript ? peekCwd(local.abs) : undefined)
     ?? (local.named ? (opts.cwd || evidence?.cwd) : undefined);
   const key = cwd ? deriveProjectKey(cwd).key : undefined;
