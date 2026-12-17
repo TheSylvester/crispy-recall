@@ -15,7 +15,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { platform, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -352,8 +352,14 @@ describe.skipIf(win32)('mirror sweep', () => {
 it('Gemini Stop supplies missing provenance even when a sweep already pushed every byte', async () => {
   const sid = randomUUID();
   const parent = randomUUID();
-  setEnv('GEMINI_HOME', join(satTmp, 'gemini'));
-  const dir = join(satTmp, 'gemini', 'antigravity-cli', 'brain', sid, '.system_generated', 'logs');
+  // Reproduce macOS /var → /private/var on Linux too. The sweep sees
+  // the real root while Stop supplies the path through the alias.
+  const home = join(satTmp, 'gemini');
+  const alias = join(satTmp, 'gemini-link');
+  mkdirSync(home);
+  symlinkSync(home, alias, 'junction');
+  setEnv('GEMINI_HOME', alias);
+  const dir = join(alias, 'antigravity-cli', 'brain', sid, '.system_generated', 'logs');
   mkdirSync(dir, { recursive: true });
   const named = join(dir, 'transcript_full.jsonl');
   const text = JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', step_index: 1,

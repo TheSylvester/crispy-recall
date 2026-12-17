@@ -280,6 +280,16 @@ describe('push-pending', () => {
     expect(metaOf(appends()[1]!).hook).toBeUndefined();
   });
 
+  it('logs a dropped named path once, without offering a truncated Gemini log', async () => {
+    const dir = join(sandbox, 'gemini', 'antigravity-cli', 'brain', 'sample', '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    const named = join(dir, 'transcript.jsonl');
+    writeFileSync(named, '{}\n');
+    expect((await runPushBundle(['--named', named])).code).toBe(0);
+    expect(appends()).toHaveLength(0);
+    expect(logLines().filter(l => l.includes('named-skipped') && l.includes(named))).toHaveLength(1);
+  });
+
   it('skips a 10-day-old file by default, and takes it with --full', async () => {
     const old = claudeTranscript('-stale', '/tmp/proj');
     const ts = (Date.now() - 10 * 24 * 3600 * 1000) / 1000;

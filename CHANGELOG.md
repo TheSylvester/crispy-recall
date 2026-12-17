@@ -5,6 +5,8 @@
 - Added Gemini (Antigravity CLI) transcript search, session reads, backfill,
   Stop hook, skill installation and hub sync. Use `--vendor gemini` with
   search, list or backfill. Upgrade the hub before pushing Gemini history.
+- Fixed Gemini Stop pushes through symlinked directories on macOS and Linux.
+  Skipped named transcripts now appear in `push.log`.
 
 ## 0.4.0 — 2026-09-11
 

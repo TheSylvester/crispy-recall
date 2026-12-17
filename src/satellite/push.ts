@@ -44,7 +44,7 @@ import {
 import { join, relative, resolve } from 'node:path';
 import { glob } from 'glob';
 import { logsDir, runDir } from '../paths.js';
-import { transcriptRoots } from '../recall/transcript-roots.js';
+import { canonicalPath, transcriptRoots } from '../recall/transcript-roots.js';
 import { deriveProjectKey } from '../recall/project-key.js';
 import { readSatelliteConfig } from '../installer/config.js';
 import {
@@ -309,6 +309,7 @@ interface Ctx {
   host: string;
   deadline: number;
   result: PushResult;
+  namedHandled?: boolean;
 }
 
 const nowIso = () => new Date().toISOString();
@@ -354,6 +355,10 @@ export async function runPush(opts: PushOptions = {}): Promise<PushResult> {
   const sat = readSatelliteConfig();
   if (!sat) return result;
 
+  const logDropped = (reason: string) => {
+    if (opts.named) pushLog(`${nowIso()} named-skipped host=${sat.host} path=${opts.named} reason=${reason}`);
+  };
+
   // ---- single-flight ----
   let haveLock = tryAcquirePushLock();
   if (!haveLock && opts.lockWaitMs) {
@@ -364,6 +369,7 @@ export async function runPush(opts: PushOptions = {}): Promise<PushResult> {
     }
   }
   if (!haveLock && !opts.proceedWithoutLock) {
+    logDropped('push lock busy');
     result.lockBusy = true;
     return result;
   }
@@ -405,6 +411,7 @@ export async function runPush(opts: PushOptions = {}): Promise<PushResult> {
     result.incomplete = true;
     pushLog(`${nowIso()} push-failed host=${ctx.host} err=${(e as Error).message}`);
   } finally {
+    if (!ctx.namedHandled) logDropped(result.incomplete ? 'incomplete push' : 'file missing or outside transcript layout');
     stopHeartbeat();
     if (haveLock) releasePushLock();
     // D5: ONE line per run. The satellite has no hub log and no database, so
@@ -426,7 +433,9 @@ async function pushVendor(
   const out: VendorOutcome = { fullSweepDue: false, transportFailed: false };
 
   // ---- enumerate ----
-  const named = opts.named && underRoot(vr.root, opts.named) ? resolve(opts.named) : undefined;
+  // Match the resolver's spelling before containment and deduplication.
+  // Only Gemini resolves symlinks in its root (e.g. /var → /private/var).
+  const named = opts.named && resolve(vr.vendor === 'gemini' ? canonicalPath(opts.named) : opts.named);
   let swept: string[] = [];
   try {
     swept = await glob(vendorPattern(vr), { nodir: true });
@@ -446,7 +455,7 @@ async function pushVendor(
     files.push({ abs, rel: relFor(vr.root, abs), size: st.size, mtime: Math.floor(st.mtimeMs), named: isNamed });
   };
   // The --named file goes first, through the same rel derivation.
-  if (named) consider(named, true);
+  if (named && underRoot(vr.root, named)) consider(named, true);
   for (const f of swept) consider(f, false);
 
   // Older hubs need no Gemini capability when we have nothing to offer.
@@ -630,6 +639,7 @@ async function pushFile(
 ): Promise<void> {
   let size: number;
   try { size = statSync(local.abs).size; } catch { return; }
+  if (local.named) ctx.namedHandled = true;
   let offset = reset ? 0 : hubOffset;
   // A sweep can win the race with Stop. A zero-byte final append still
   // carries the hook's project/parent and proves the mirrored prefix.
