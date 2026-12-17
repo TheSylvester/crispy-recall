@@ -1,3 +1,4 @@
+import { transcriptVendors, type TranscriptVendor } from './transcript-layout.js';
 import { resetEmbedRetries } from './embed-failures.js';
 /**
  * Recall Catch-up — FTS5 catch-up + embedding backfill orchestration
@@ -127,7 +128,7 @@ function startLockHeartbeat(lockPath: string): NodeJS.Timeout {
 // FTS5 Catch-up
 // ============================================================================
 
-export async function runFts5Catchup(opts?: { vendors?: ('claude' | 'codex')[] }): Promise<void> {
+export async function runFts5Catchup(opts?: { vendors?: TranscriptVendor[] }): Promise<void> {
   writeStatus({ phase: 'fts5-indexing' });
 
   const sessions = listAllSessions({ vendors: opts?.vendors });
@@ -318,7 +319,7 @@ export async function runEmbeddingBackfill(): Promise<void> {
 
 export interface StartCatchupOptions {
   autoEmbed?: boolean;
-  vendors?: ('claude' | 'codex')[];
+  vendors?: TranscriptVendor[];
 }
 
 /**
@@ -331,7 +332,7 @@ export async function startRecallCatchup(opts: StartCatchupOptions = {}): Promis
     source: 'recall-catchup',
     level: 'info',
     summary: 'startRecallCatchup called',
-    data: { autoEmbed: !!opts.autoEmbed, vendors: opts.vendors ?? ['claude', 'codex'] },
+    data: { autoEmbed: !!opts.autoEmbed, vendors: opts.vendors ?? transcriptVendors },
   });
 
   if (running) {

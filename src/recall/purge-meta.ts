@@ -19,6 +19,7 @@
  * @module recall/purge-meta
  */
 
+import { isTranscriptVendor } from './transcript-layout.js';
 import { existsSync } from 'node:fs';
 import { getDb, openReadonlyDb, type RecallDb } from '../db.js';
 import { dbPath } from '../paths.js';
@@ -168,7 +169,7 @@ function purgeWalk(d: RecallDb, dryRun: boolean): PurgeMetaSummary {
       summary.sessionsSkippedNoPath++;
       continue;
     }
-    if (prov.vendor !== 'claude' && prov.vendor !== 'codex') {
+    if (!isTranscriptVendor(prov.vendor)) {
       summary.sessionsFailedParse++;
       continue;
     }

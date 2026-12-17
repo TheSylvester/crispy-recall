@@ -12,6 +12,7 @@
  * @module hub/protocol
  */
 
+import type { TranscriptVendor } from '../recall/transcript-layout.js';
 import { HEX64_RE } from './hash.js';
 import type { MirrorMeta } from '../recall/mirror-meta.js';
 
@@ -64,7 +65,7 @@ export const HEADER_STALE = 'x-recall-stale';
 // Types
 // ---------------------------------------------------------------------------
 
-export type HubVendor = 'claude' | 'codex';
+export type HubVendor = TranscriptVendor;
 
 /** `GET /v1/health` → 200. Unauthenticated. */
 export interface HealthResponse {

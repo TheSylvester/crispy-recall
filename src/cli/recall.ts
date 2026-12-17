@@ -21,6 +21,7 @@
  * and deduplication by session.
  */
 
+import { isTranscriptVendor, type TranscriptVendor } from '../recall/transcript-layout.js';
 import { dualPathSearch } from '../recall/vector-search.js';
 import { parseDateBounds } from '../recall/date-bounds.js';
 import { disposeEmbedder } from '../recall/embedder.js';
@@ -372,7 +373,7 @@ INSTALL FLAGS (with 'recall install')
 
 BACKFILL FLAGS (with 'recall backfill')
   --auto-embed     Skip the interactive prompt for large embedding gaps
-  --vendor V       Restrict to one vendor: claude | codex (omit for both)
+  --vendor V       Restrict to one vendor: claude | codex | gemini (search, list, backfill)
   --detach         Spawn a detached child and return immediately
   --purge-meta     Delete already-indexed machine boilerplate rows, recomputed
                    from the source transcripts with the ingest meta filter.
@@ -573,7 +574,7 @@ function runList() {
   const effectiveLimit = limit > 0 ? limit : 50;
   const scope = projectScope();
   const sessions = listSessions(
-    getDbPath(), effectiveLimit, since, undefined, scope.projectId, until, scope.projectKey,
+    getDbPath(), effectiveLimit, since, undefined, scope.projectId, until, scope.projectKey, parseVendors()?.[0],
   );
 
   if (raw) {
@@ -810,6 +811,7 @@ async function runSearch(query: string) {
   const { createdFrom, createdTo } = parseDateBounds(since, until);
   const r = await dualPathSearch(query, {
     limit: ceiling,
+    vendor: parseVendors()?.[0],
     createdFrom,
     createdTo,
     ...(scope.projectId ? { projectId: scope.projectId } : {}),
@@ -1159,11 +1161,11 @@ function gitErrLine(err: unknown): string {
 // Mode: backfill (T3)
 // ---------------------------------------------------------------------------
 
-function parseVendors(): ('claude' | 'codex')[] | undefined {
+function parseVendors(): TranscriptVendor[] | undefined {
   const v = flagValue('--vendor');
   if (!v) return undefined;
-  if (v === 'claude' || v === 'codex') return [v];
-  console.error(`Invalid --vendor "${v}" (expected "claude" or "codex")`);
+  if (isTranscriptVendor(v)) return [v];
+  console.error(`Invalid --vendor "${v}" (expected "claude", "codex" or "gemini")`);
   exit(1);
 }
 

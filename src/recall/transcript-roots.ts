@@ -1,5 +1,5 @@
 /**
- * The two transcript roots, resolved in ONE place (spec §2.1 hub guard).
+ * The transcript roots, resolved in ONE place (spec §2.1 hub guard).
  *
  * `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honoured everywhere — a scan, the
  * Stop hook, the installer, the satellite pusher — EXCEPT on a hub whose
@@ -16,6 +16,9 @@
  * @module recall/transcript-roots
  */
 
+import { realpathSync } from 'node:fs';
+import type { TranscriptRoot } from './transcript-layout.js';
+export type { TranscriptRoot } from './transcript-layout.js';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { readHostRecords } from '../hub/runtime.js';
@@ -47,8 +50,9 @@ function guardedHosts(override: string): string[] {
   return Object.keys(readHostRecords());
 }
 
-function resolveRoot(envVar: 'CLAUDE_CONFIG_DIR' | 'CODEX_HOME', fallback: string): string {
-  const override = process.env[envVar];
+function resolveRoot(envVar: 'CLAUDE_CONFIG_DIR' | 'CODEX_HOME' | 'GEMINI_HOME', fallback: string): string {
+  const raw = process.env[envVar];
+  const override = raw && envVar === 'GEMINI_HOME' ? canonicalPath(raw) : raw;
   if (!override || override.length === 0) return fallback;
   const hosts = guardedHosts(override);
   if (hosts.length === 0) return override;
@@ -74,13 +78,24 @@ export function codexRoot(): string {
   return resolveRoot('CODEX_HOME', defaultCodexRoot());
 }
 
-export interface TranscriptRoot { vendor: 'claude' | 'codex'; root: string }
+export function canonicalPath(path: string): string {
+  try { return realpathSync(path); } catch { return path; }
+}
 
-/** Both roots, in the vendor order every caller uses. */
+export function geminiHome(): string {
+  return resolveRoot('GEMINI_HOME', join(homedir(), '.gemini'));
+}
+
+export function geminiRoot(): string {
+  return canonicalPath(join(geminiHome(), 'antigravity-cli'));
+}
+
+/** Local roots, in the vendor order every caller uses. */
 export function transcriptRoots(): TranscriptRoot[] {
   return [
     { vendor: 'claude', root: claudeRoot() },
     { vendor: 'codex', root: codexRoot() },
+    { vendor: 'gemini', root: geminiRoot() },
   ];
 }
 

@@ -20,6 +20,7 @@
  * @module recall/vector-search
  */
 
+import type { TranscriptVendor } from './transcript-layout.js';
 import { coordinatedQueryEmbed } from './query-embed-coordinator.js';
 import { quantizeToQ8, computeNorm } from './quantize.js';
 import { searchMessagesFts, searchMessagesSemantic, getEmbedVersionStats } from './message-store.js';
@@ -39,6 +40,7 @@ export interface DualPathSearchOptions {
   projectId?: string;
   /** Repo-derived project key (spec §4). Matched BESIDE projectId, never instead. */
   projectKey?: string;
+  vendor?: TranscriptVendor;
   sessionId?: string;
   /** Session ID to exclude from results (caller's own session). */
   excludeSessionId?: string;
@@ -152,7 +154,7 @@ export async function dualPathSearch(
   }
 
   // Run both paths (both are synchronous SQLite operations)
-  const ftsResults = searchMessagesFts(query, fetchLimit, opts?.projectId, opts?.sessionId, opts?.excludeSessionId, opts?.skipIdf, opts?.projectKey, opts?.createdFrom, opts?.createdTo);
+  const ftsResults = searchMessagesFts(query, fetchLimit, opts?.projectId, opts?.sessionId, opts?.excludeSessionId, opts?.skipIdf, opts?.projectKey, opts?.createdFrom, opts?.createdTo, opts?.vendor);
 
   const semanticResults = queryQ8 && queryNorm > 0
     ? searchMessagesSemantic(queryQ8, queryNorm, queryScale, {
@@ -161,6 +163,7 @@ export async function dualPathSearch(
         createdTo: opts?.createdTo,
         projectId: opts?.projectId,
         projectKey: opts?.projectKey,
+        vendor: opts?.vendor,
         sessionId: opts?.sessionId,
         excludeSessionId: opts?.excludeSessionId,
         tolerant,

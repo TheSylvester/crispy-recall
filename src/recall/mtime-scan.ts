@@ -1,7 +1,7 @@
 /**
  * mtime-scan — T1/T2 shared module for steady-state catch-up.
  *
- * Walks the Claude + Codex transcript roots, compares (mtime, size) against
+ * Walks the local transcript roots, compares (mtime, size) against
  * the `ingest_watermark` table, and ingests any file whose pair changed.
  * Watermarks advance ONLY after a successful ingest (advance-then-ingest
  * would silently drop turns on partial failure).
@@ -19,11 +19,12 @@
  * @module recall/mtime-scan
  */
 
+import { sessionIdFromPath, vendorPattern, type TranscriptVendor, type TranscriptRoot } from './transcript-layout.js';
 import { glob } from 'glob';
 import { statSync } from 'node:fs';
 import { getDb } from '../db.js';
-import { dbPath, transcriptGlob } from '../paths.js';
-import { claudeRoot, codexRoot } from './transcript-roots.js';
+import { dbPath } from '../paths.js';
+import { transcriptRoots } from './transcript-roots.js';
 import { log } from '../log.js';
 import { ingestSessionMessages } from './message-ingest.js';
 
@@ -31,7 +32,7 @@ interface WatermarkRow {
   transcript_path: string;
   last_mtime: number;
   last_size: number;
-  vendor: 'claude' | 'codex';
+  vendor: TranscriptVendor;
 }
 
 export interface ScanResult {
@@ -47,34 +48,22 @@ export interface ScanResult {
 
 /** A scan root: the VENDOR directory (`<remoteRoot()>/<host>/claude` or
  *  `.../codex`) and the vendor its files belong to (spec §2.5). */
-export interface ScanRoot {
-  root: string;
-  vendor: 'claude' | 'codex';
-}
+export type ScanRoot = TranscriptRoot;
 
 export interface MtimeScanOptions {
-  vendors?: ('claude' | 'codex')[];
-  /** When given, REPLACES the two home roots (and `vendors` is ignored). Each
+  vendors?: TranscriptVendor[];
+  /** When given, REPLACES the home roots (and `vendors` is ignored). Each
    *  entry's pattern is built exactly as the home roots are, so the watermark
    *  key (the glob'd string) is byte-identical to `mirrorFilePath(...)`. */
   roots?: ScanRoot[];
   /** Pre-ingest veto (the hub's cross-host collision check, spec S11). A
    *  returned string is the refusal reason: the file counts as `failed`, is
    *  not ingested, and its watermark is left untouched. */
-  guard?: (file: string, vendor: 'claude' | 'codex') => string | null;
+  guard?: (file: string, vendor: TranscriptVendor) => string | null;
 }
 
 export async function mtimeScan(opts?: MtimeScanOptions): Promise<ScanResult> {
-  const patterns: Array<[string, 'claude' | 'codex']> = [];
-  if (opts?.roots) {
-    for (const r of opts.roots) {
-      patterns.push([transcriptGlob(r.root, r.vendor === 'claude' ? 'projects' : 'sessions', '**', '*.jsonl'), r.vendor]);
-    }
-  } else {
-    const vendors = opts?.vendors ?? ['claude', 'codex'];
-    if (vendors.includes('claude')) patterns.push([transcriptGlob(claudeRoot(), 'projects', '**', '*.jsonl'), 'claude']);
-    if (vendors.includes('codex')) patterns.push([transcriptGlob(codexRoot(), 'sessions', '**', '*.jsonl'), 'codex']);
-  }
+  const roots = opts?.roots ?? transcriptRoots().filter(r => !opts?.vendors || opts.vendors.includes(r.vendor));
 
   const db = getDb(dbPath());
   const watermarks = new Map<string, WatermarkRow>();
@@ -85,8 +74,9 @@ export async function mtimeScan(opts?: MtimeScanOptions): Promise<ScanResult> {
 
   const result: ScanResult = { scanned: 0, unchanged: 0, ingested: 0, refused: 0, failed: 0 };
 
-  for (const [pattern, vendor] of patterns) {
-    const files = await glob(pattern, { nodir: true });
+  for (const root of roots) {
+    const { vendor } = root;
+    const files = await glob(vendorPattern(root), { nodir: true });
     for (const file of files) {
       result.scanned++;
       let stat;
@@ -150,13 +140,4 @@ export async function mtimeScan(opts?: MtimeScanOptions): Promise<ScanResult> {
   return result;
 }
 
-/** Session id from a transcript path (also used by the hub push handler on
- *  the `/`-normalized vendor-relative path). */
-export function sessionIdFromPath(file: string, vendor: 'claude' | 'codex'): string {
-  // Claude: ~/.claude/projects/<encoded>/<session-uuid>.jsonl  → basename minus .jsonl
-  // Codex:  ~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<uuid>.jsonl → trailing uuid
-  const base = file.split('/').pop()!.replace(/\.jsonl$/, '');
-  if (vendor === 'claude') return base;
-  const m = base.match(/^rollout-.+-([0-9a-f-]{36})$/i);
-  return m ? m[1] : base;
-}
+export { sessionIdFromPath } from './transcript-layout.js';

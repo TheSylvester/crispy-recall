@@ -1,3 +1,7 @@
+import { readGeminiEntries } from '../adapters/gemini/transcript.js';
+import { geminiSummary } from '../adapters/gemini/summary.js';
+import { geminiRoot } from './transcript-roots.js';
+import type { TranscriptVendor } from './transcript-layout.js';
 import { recordEmbedFailure, recordEmbedSuccess, exhaustedEmbedMessageIds } from './embed-failures.js';
 /**
  * Message Ingest — Per-session message-level ingestion for the recall pipeline
@@ -115,13 +119,14 @@ export function extractEntryText(entry: TranscriptEntry): string {
  */
 export function loadTranscriptEntries(
   transcriptPath: string,
-  vendor: 'claude' | 'codex',
+  vendor: TranscriptVendor,
   canonicalSessionId: string,
 ): TranscriptEntry[] {
   if (vendor === 'claude') {
     const raw = parseJsonlFile(transcriptPath);
     return adaptClaudeEntries(raw as unknown as Record<string, unknown>[]);
   }
+  if (vendor === 'gemini') return readGeminiEntries(transcriptPath, canonicalSessionId);
   return adaptCodexJsonlRecords(parseCodexJsonlFile(transcriptPath), canonicalSessionId);
 }
 
@@ -140,7 +145,7 @@ export function loadTranscriptEntries(
  */
 export function countIndexableRecords(
   transcriptPath: string,
-  vendor: 'claude' | 'codex',
+  vendor: TranscriptVendor,
   canonicalSessionId: string,
 ): number {
   let rawEntries: TranscriptEntry[];
@@ -188,20 +193,23 @@ function entriesCwd(entries: TranscriptEntry[]): string | undefined {
  *
  * @param sessionId       The session ID to ingest.
  * @param transcriptPath  Absolute path to the vendor JSONL file.
- * @param vendor          Vendor format of the transcript ('claude' | 'codex').
+ * @param vendor          Vendor format of the transcript.
  * @param options         Processing options (force, verbose, projectId).
  * @returns               Result with session ID, message count, and skip/error status.
  */
 export async function ingestSessionMessages(
   sessionId: string,
   transcriptPath: string,
-  vendor: 'claude' | 'codex',
+  vendor: TranscriptVendor,
   options?: IngestOptions,
 ): Promise<IngestResult> {
   // 0. Classify FIRST — the canonical id must be resolved BEFORE the Codex
   //    adapter synthesizes message_ids from it (message_id is the dedup PK;
   //    ingesting one child under two identities would insert it twice).
+  const summary = vendor === 'gemini' && !isUnderRemoteRoot(transcriptPath) && !options?.hook
+    ? geminiSummary(geminiRoot(), sessionId) : undefined;
   const classification = classifySession({
+    geminiParent: summary?.parent,
     sessionId,
     transcriptPath,
     vendor,
@@ -263,7 +271,7 @@ export async function ingestSessionMessages(
   //    transcript's own entries (both Claude and Codex adapters carry it).
   //    Without this fallback every backfilled session lands with a NULL
   //    project_id and is invisible to project-scoped (default) recall search.
-  const rawProjectId = options?.projectId ?? entriesCwd(rawEntries);
+  const rawProjectId = options?.projectId ?? summary?.cwd ?? entriesCwd(rawEntries);
   const projectId = rawProjectId ? normalizePath(rawProjectId) : null;
 
   //    project_key (spec §4.2): repo identity beside the cwd string. An

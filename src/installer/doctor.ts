@@ -8,6 +8,7 @@
  * @module installer/doctor
  */
 
+import type { TranscriptVendor } from '../recall/transcript-layout.js';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { join, isAbsolute } from 'node:path';
 import Database from 'better-sqlite3';
@@ -678,7 +679,7 @@ export function checkBindingHealth(): BindingHealth {
         const provenance = new Map((raw.prepare('SELECT transcript_path, session_id FROM session_provenance').all() as { transcript_path: string; session_id: string }[])
           .map(row => [row.transcript_path, row.session_id]));
         emptyWatermarkedTranscripts = 0;
-        for (const row of raw.prepare('SELECT transcript_path, vendor FROM ingest_watermark').iterate() as Iterable<{ transcript_path: string; vendor: 'claude' | 'codex' }>) {
+        for (const row of raw.prepare('SELECT transcript_path, vendor FROM ingest_watermark').iterate() as Iterable<{ transcript_path: string; vendor: TranscriptVendor }>) {
           const id = provenance.get(row.transcript_path) ?? sessionIdFromPath(row.transcript_path.replace(/\\/g, '/'), row.vendor);
           if (!sessions.has(id)) emptyWatermarkedTranscripts++;
         }

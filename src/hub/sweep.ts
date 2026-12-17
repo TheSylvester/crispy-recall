@@ -6,6 +6,7 @@
  * @module hub/sweep
  */
 
+import type { TranscriptVendor } from '../recall/transcript-layout.js';
 import { remoteRoot, transcriptGlob } from '../paths.js';
 import { mtimeScan, sessionIdFromPath, type ScanResult } from '../recall/mtime-scan.js';
 import { clearProjectKeyCache } from '../recall/project-key.js';
@@ -40,7 +41,7 @@ const loggedRefusals = new Set<string>();
  * and overwrite its provenance. Also applied by the backfill/repair catch-up
  * for mirror files. Logged once per path per process.
  */
-export function mirrorSweepGuard(file: string, vendor: 'claude' | 'codex'): string | null {
+export function mirrorSweepGuard(file: string, vendor: TranscriptVendor): string | null {
   const host = hostOfMirrorPath(file);
   if (!host) return null;
   const sessionId = sessionIdFromPath(file, vendor);

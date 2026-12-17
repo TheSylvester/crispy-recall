@@ -11,12 +11,14 @@
  * @module core/recall/memory-queries
  */
 
+import { geminiConversationId, type TranscriptVendor } from './transcript-layout.js';
+import { readGeminiTurnContent } from '../adapters/gemini/transcript.js';
 import { getDb } from '../db.js';
 import { parseDateBounds } from './date-bounds.js';
 import { dbPath } from '../paths.js';
 import { readClaudeTurnContent, type TurnContent } from '../adapters/claude/jsonl-reader.js';
 import { readCodexTurnContent } from '../adapters/codex/codex-jsonl-reader.js';
-import { projectScopeSql, searchMessagesFtsMeta, getMessageByUuid, getAdjacentMessages, getSessionMessageCount, grepMessages, readSessionMessages, inferRole } from './message-store.js';
+import { vendorScopeSql, projectScopeSql, searchMessagesFtsMeta, getMessageByUuid, getAdjacentMessages, getSessionMessageCount, grepMessages, readSessionMessages, inferRole } from './message-store.js';
 import type { MessageRecord, MessageSearchResult, MessageSearchMeta, GrepMatch, SessionPage } from './message-store.js';
 import { dualPathSearch } from './vector-search.js';
 import type { DualPathSearchResult } from './vector-search.js';
@@ -64,6 +66,7 @@ export function listSessions(
   projectId?: string,
   until?: string,
   projectKey?: string,
+  vendor?: TranscriptVendor,
 ): ListResult[] {
   const db = getDb(dbPath);
   const params: (string | number)[] = [];
@@ -86,6 +89,7 @@ export function listSessions(
   }
   const scope = projectScopeSql('m', projectId, projectKey, params);
   if (scope) conditions.push(scope);
+  if (vendor) conditions.push(vendorScopeSql(vendor, params));
 
   const whereClause = conditions.length > 0 ? 'WHERE ' + conditions.join(' AND ') : '';
   params.push(limit);
@@ -117,6 +121,7 @@ export function readTurnContent(file: string, offset: number): TurnContent | nul
   // Normalize separators so the codex-path test works on Windows-native paths
   // (backslash) as well as POSIX. Mirrors src/url-path-resolver.ts.
   const p = file.replace(/\\/g, '/');
+  if (geminiConversationId(p)) return readGeminiTurnContent(file, offset);
   if (p.includes('/.codex/') || p.includes('/codex/')) {
     const result = readCodexTurnContent(file, offset);
     if (!result) return null;

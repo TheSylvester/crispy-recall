@@ -35,6 +35,7 @@
  *
  * @module git-attribution
  */
+import type { TranscriptVendor } from './recall/transcript-layout.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -289,7 +290,7 @@ interface CandidateFile {
   parentSessionId: string | null;
   agentType: string | null;
   mtimeMs: number;
-  vendor: 'claude' | 'codex';
+  vendor: TranscriptVendor;
 }
 
 interface InvocationTranscripts {

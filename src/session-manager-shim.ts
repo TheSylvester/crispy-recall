@@ -15,8 +15,8 @@
  */
 
 import { globSync } from 'glob';
-import { transcriptGlob } from './paths.js';
-import { claudeRoot, codexRoot } from './recall/transcript-roots.js';
+import { sessionIdFromPath, vendorPattern, type TranscriptVendor } from './recall/transcript-layout.js';
+import { transcriptRoots } from './recall/transcript-roots.js';
 import { mirrorRoots } from './hub/mirror.js';
 import type { TranscriptEntry } from './transcript.js';
 
@@ -25,7 +25,7 @@ export interface ShimSessionInfo {
   sessionId: string;
   path: string;             // JSONL file path
   isSidechain: boolean;     // always false in standalone — no system sessions
-  vendor: 'claude' | 'codex';
+  vendor: TranscriptVendor;
   projectPath?: string | null;
 }
 
@@ -50,67 +50,15 @@ export async function loadSession(_sessionId: string): Promise<TranscriptEntry[]
   return [];
 }
 
-/**
- * Enumerate every session known to the standalone.
- *
- * Globs the Claude + Codex transcript roots (honoring CLAUDE_CONFIG_DIR /
- * CODEX_HOME env overrides) and derives sessionId from the filename.
- */
-export function listAllSessions(opts?: { vendors?: ('claude' | 'codex')[] }): ShimSessionInfo[] {
-  const vendors = opts?.vendors ?? ['claude', 'codex'];
-
+/** Local sessions precede mirrors for the hub's cross-host collision guard. */
+export function listAllSessions(opts?: { vendors?: TranscriptVendor[] }): ShimSessionInfo[] {
   const out: ShimSessionInfo[] = [];
-
-  if (vendors.includes('claude')) {
-    const files = globSync(transcriptGlob(claudeRoot(), 'projects', '**', '*.jsonl'), { nodir: true });
-    for (const file of files) {
-      out.push({
-        sessionId: sessionIdFromPath(file, 'claude'),
-        path: file,
-        isSidechain: false,
-        vendor: 'claude',
-      });
+  for (const root of [...transcriptRoots(), ...mirrorRoots()]) {
+    const { vendor } = root;
+    if (opts?.vendors && !opts.vendors.includes(vendor)) continue;
+    for (const path of globSync(vendorPattern(root), { nodir: true })) {
+      out.push({ sessionId: sessionIdFromPath(path, vendor), path, isSidechain: false, vendor });
     }
   }
-  if (vendors.includes('codex')) {
-    const files = globSync(transcriptGlob(codexRoot(), 'sessions', '**', '*.jsonl'), { nodir: true });
-    for (const file of files) {
-      out.push({
-        sessionId: sessionIdFromPath(file, 'codex'),
-        path: file,
-        isSidechain: false,
-        vendor: 'codex',
-      });
-    }
-  }
-
-  // Satellite mirror roots (spec §2.5): `recall backfill` and `repair --full`
-  // re-ingest the mirror beside the home roots. The pattern is built exactly
-  // as above so the path string matches the hub's watermark key byte-for-byte.
-  for (const r of mirrorRoots()) {
-    if (!vendors.includes(r.vendor)) continue;
-    const files = globSync(
-      transcriptGlob(r.root, r.vendor === 'claude' ? 'projects' : 'sessions', '**', '*.jsonl'),
-      { nodir: true },
-    );
-    for (const file of files) {
-      out.push({
-        sessionId: sessionIdFromPath(file, r.vendor),
-        path: file,
-        isSidechain: false,
-        vendor: r.vendor,
-      });
-    }
-  }
-
   return out;
-}
-
-function sessionIdFromPath(file: string, vendor: 'claude' | 'codex'): string {
-  // Claude: ~/.claude/projects/<encoded>/<session-uuid>.jsonl  → basename minus .jsonl
-  // Codex:  ~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<uuid>.jsonl → trailing uuid
-  const base = file.split('/').pop()!.replace(/\.jsonl$/, '');
-  if (vendor === 'claude') return base;
-  const m = base.match(/^rollout-.+-([0-9a-f-]{36})$/i);
-  return m ? m[1] : base;
 }

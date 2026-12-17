@@ -1,3 +1,4 @@
+import type { TranscriptVendor } from './transcript-layout.js';
 import { exhaustedEmbedMessageIds } from './embed-failures.js';
 /**
  * Message Store — Message-level persistence for the recall pipeline
@@ -48,7 +49,7 @@ export interface MessageRecord {
 /** Durable per-session provenance persisted alongside an ingest. */
 export interface SessionProvenanceRecord {
   sessionId: string;
-  vendor: 'claude' | 'codex';
+  vendor: TranscriptVendor;
   kind: 'root' | 'agent';
   parentSessionId: string | null;
   agentDepth: number | null;
@@ -323,6 +324,11 @@ export interface MessageSearchMeta {
   session_hits: Record<string, number>;
 }
 
+export function vendorScopeSql(vendor: TranscriptVendor, params: (string | number)[]): string {
+  params.push(vendor);
+  return 'm.session_id IN (SELECT session_id FROM session_provenance WHERE vendor = ?)';
+}
+
 /**
  * The project-scope predicate, shared by all five filter sites (spec §4.4, S3).
  *
@@ -367,6 +373,7 @@ export function searchMessagesFts(
   projectKey?: string,
   createdFrom?: number,
   createdTo?: number,
+  vendor?: TranscriptVendor,
 ): MessageSearchResult[] {
   try {
     const sanitized = sanitizeFts5Query(query, { skipIdf });
@@ -376,6 +383,7 @@ export function searchMessagesFts(
     let extraClauses = '';
     const scope = projectScopeSql('m', projectId, projectKey, params);
     if (scope) extraClauses += 'AND ' + scope + ' ';
+    if (vendor) extraClauses += 'AND ' + vendorScopeSql(vendor, params) + ' ';
     if (sessionId) {
       extraClauses += 'AND m.session_id = ? ';
       params.push(sessionId);
@@ -857,7 +865,7 @@ export function searchMessagesSemantic(
   queryQ8: Int8Array,
   queryNorm: number,
   queryScale: number,
-  opts?: { limit?: number; projectId?: string; projectKey?: string; sessionId?: string; excludeSessionId?: string; tolerant?: boolean; createdFrom?: number; createdTo?: number },
+  opts?: { limit?: number; projectId?: string; projectKey?: string; sessionId?: string; excludeSessionId?: string; tolerant?: boolean; vendor?: TranscriptVendor; createdFrom?: number; createdTo?: number },
 ): MessageSearchResult[] {
   try {
     const limit = opts?.limit ?? 20;
@@ -869,6 +877,7 @@ export function searchMessagesSemantic(
     let filterClauses = ` AND m.retrieval_class = 'hot'`;
     const scope = projectScopeSql('m', opts?.projectId, opts?.projectKey, params);
     if (scope) filterClauses += ' AND ' + scope;
+    if (opts?.vendor) filterClauses += ' AND ' + vendorScopeSql(opts.vendor, params);
     if (opts?.sessionId) {
       filterClauses += ' AND m.session_id = ?';
       params.push(opts.sessionId);

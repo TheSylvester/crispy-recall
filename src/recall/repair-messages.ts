@@ -1,5 +1,6 @@
 /** Re-read indexed transcripts without deleting sessions, repairing old sequence
  * bases, inherited fork UUIDs and missed tails. Read failures preserve all rows. */
+import type { TranscriptVendor } from './transcript-layout.js';
 import { getDb } from '../db.js';
 import { dbPath } from '../paths.js';
 import { ingestSessionMessages } from './message-ingest.js';
@@ -7,7 +8,7 @@ import { sessionIdFromPath } from './mtime-scan.js';
 
 export async function repairMessages(): Promise<{ sessions: number; inserted: number; failed: number }> {
   const d = getDb(dbPath());
-  const paths = new Map<string, { sessionId: string; vendor: 'claude' | 'codex' }>();
+  const paths = new Map<string, { sessionId: string; vendor: TranscriptVendor }>();
   for (const row of d.all('SELECT transcript_path, vendor FROM ingest_watermark')) {
     paths.set(row.transcript_path, { sessionId: sessionIdFromPath(row.transcript_path, row.vendor), vendor: row.vendor });
   }

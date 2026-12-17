@@ -52,6 +52,7 @@ beforeEach(() => {
   restore = _setTestRoot(join(sandbox, '.recall'));
   setEnv('CLAUDE_CONFIG_DIR', undefined);
   setEnv('CODEX_HOME', undefined);
+  setEnv('GEMINI_HOME', undefined);
   _resetRootWarnings();
 });
 
@@ -75,6 +76,7 @@ describe('transcript roots — defaults', () => {
     expect(transcriptRoots()).toEqual([
       { vendor: 'claude', root: claudeRoot() },
       { vendor: 'codex', root: codexRoot() },
+      { vendor: 'gemini', root: join(homedir(), '.gemini', 'antigravity-cli') },
     ]);
   });
 

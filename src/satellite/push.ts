@@ -36,13 +36,14 @@
  * @module satellite/push
  */
 
+import { vendorPattern } from '../recall/transcript-layout.js';
 import {
   appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync,
   statSync, unlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { glob } from 'glob';
-import { logsDir, runDir, transcriptGlob } from '../paths.js';
+import { logsDir, runDir } from '../paths.js';
 import { transcriptRoots } from '../recall/transcript-roots.js';
 import { deriveProjectKey } from '../recall/project-key.js';
 import { readSatelliteConfig } from '../installer/config.js';
@@ -189,13 +190,7 @@ export interface VendorRoot { vendor: HubVendor; root: string }
  *  record, and a satellite has none — the pusher always reads what it is
  *  configured to push. */
 export function vendorRoots(): VendorRoot[] {
-  return transcriptRoots();
-}
-
-function vendorPattern(v: VendorRoot): string {
-  return v.vendor === 'claude'
-    ? transcriptGlob(v.root, 'projects', '**', '*.jsonl')
-    : transcriptGlob(v.root, 'sessions', '**', '*.jsonl');
+  return transcriptRoots().filter(r => r.vendor !== 'gemini');
 }
 
 /** `rel` for a file under `root`, forward-slashed. NEVER glob's `posix:true`. */
