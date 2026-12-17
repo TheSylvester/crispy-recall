@@ -14,7 +14,7 @@ when_to_use: >-
 
 # Recall
 
-Search + read past Claude Code / Codex session transcripts. Command: `recall`
+Search + read past Claude Code, Codex and Gemini (Antigravity CLI) session transcripts. Command: `recall`
 (fallback: `$RECALL_BIN`).
 
 **Pattern: search → read the match.** `recall "query"` returns rows with session ID +

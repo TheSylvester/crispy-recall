@@ -7,6 +7,7 @@
  * @module installer/status
  */
 
+import { inspectGemini, printGemini, type GeminiStatus } from './gemini.js';
 import { existsSync, statSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getDb } from '../db.js';
@@ -23,6 +24,7 @@ import { readEmbedFailure, type EmbedFailure } from '../recall/embed-failures.js
  *  so `getStatus()` stays synchronous (printStatus calls it synchronously and
  *  `pending bytes` needs a hub round-trip — that is a doctor line). */
 export interface SatelliteStatusReport {
+  gemini?: GeminiStatus;
   mode: 'satellite';
   hubUrl: string;
   host: string;
@@ -31,6 +33,7 @@ export interface SatelliteStatusReport {
 }
 
 export interface StatusReport {
+  gemini?: GeminiStatus;
   mode?: 'hub';
   dbPath: string;
   dbSizeBytes: number;
@@ -60,6 +63,7 @@ export function getStatus(): StatusReport | SatelliteStatusReport {
     } catch { /* no pushes yet */ }
     return {
       mode: 'satellite',
+      gemini: inspectGemini(),
       hubUrl: sat.hubUrl,
       host: sat.host,
       tokenPresent: sat.token !== null,
@@ -95,6 +99,7 @@ export function getStatus(): StatusReport | SatelliteStatusReport {
 
   return {
     mode: 'hub',
+    gemini: inspectGemini(),
     dbPath: dbPath(),
     dbSizeBytes,
     messageCount,
@@ -118,6 +123,7 @@ export function printStatus(json: boolean): void {
   if (s.mode === 'satellite') {
     console.log('recall status (satellite)');
     console.log('-------------------------');
+    printGemini(s.gemini);
     console.log(`Hub:           ${s.hubUrl}`);
     console.log(`Host:          ${s.host || 'unknown'}`);
     console.log(`Token:         ${s.tokenPresent ? 'present' : 'MISSING — run `recall install --hub … --token …`'}`);
@@ -128,6 +134,7 @@ export function printStatus(json: boolean): void {
   const mb = (s.dbSizeBytes / (1024 * 1024)).toFixed(1);
   console.log('recall status');
   console.log('-------------');
+  printGemini(s.gemini);
   console.log(`DB:            ${s.dbPath} (${mb} MB)`);
   console.log(`Messages:      ${s.messageCount} searchable${s.agentMessageCount > 0 ? ` (+${s.agentMessageCount} agent-leaf, cold/explicit-read only)` : ''}`);
   console.log(`Last ingest:   ${s.lastIngest ?? 'never'}`);

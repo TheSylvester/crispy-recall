@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -91,4 +92,24 @@ it('survives a changed summaries schema', async () => {
   new Database(join(geminiRoot(), 'conversation_summaries.db')).close();
   expect(await scan()).toMatchObject({ ingested: 1, failed: 0 });
   expect(db().get('SELECT * FROM messages')).toMatchObject({ project_id: null, retrieval_class: 'hot' });
+});
+
+it('the bundled Stop hook acknowledges a child, records its root and ignores truncated siblings', () => {
+  const invoke = (transcriptPath: string) => {
+    const result = spawnSync(process.execPath, ['dist/stop-hook.js'], {
+      env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'claude'), CODEX_HOME: join(dir, 'codex') },
+      input: JSON.stringify({
+        conversationId: 'demo', rootConversationId: 'parent', transcriptPath,
+        cwd: '/example', hookEventName: 'Stop',
+      }),
+      encoding: 'utf8',
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe('{}');
+  };
+  invoke(file.replace('_full', ''));
+  expect(db().all('SELECT * FROM messages')).toHaveLength(0);
+  invoke(file);
+  expect(db().get('SELECT * FROM messages')).toMatchObject({ project_id: '/example', session_id: 'demo', retrieval_class: 'agent' });
+  expect(db().get('SELECT * FROM session_provenance')).toMatchObject({ vendor: 'gemini', parent_session_id: 'parent' });
 });

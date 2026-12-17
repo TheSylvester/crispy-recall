@@ -12,6 +12,7 @@
  * @module installer/preflight
  */
 
+import { inspectGemini, type GeminiStatus } from './gemini.js';
 import {
   existsSync, readFileSync, writeFileSync, accessSync, unlinkSync,
   constants as fsConstants, statfsSync, mkdirSync, statSync,
@@ -44,6 +45,7 @@ export type { GpuInfo };
 export type PreflightReport = {
   platform: { os: string; arch: string; isWsl: boolean; ok: boolean };
   claude: { ok: boolean; status: string; paths: Record<string, string>; existingHooks: number; existingInstall: boolean };
+  gemini?: GeminiStatus;
   codex: { ok: boolean; status: string; paths: Record<string, string> } | null;
   runtime: { node: string; disk: string; network: string; binaryArch: string; gpu: GpuInfo };
   /** Present only on a satellite run — the installer persists `host`. */
@@ -608,6 +610,17 @@ export async function runPreflight(opts: PreflightOptions = {}): Promise<Preflig
   if (!sat) await checkMacosFloor(report, opts);
   checkClaude(report);
   checkCodex(report);
+  const gemini = inspectGemini();
+  if (gemini) {
+    report.gemini = gemini;
+    const { hooks, skillFile } = gemini.paths;
+    if (!gemini.ok || (existsSync(hooks) && !canWrite(hooks))) {
+      gemini.ok = false;
+      report.failures.push({ check: 'gemini.hooks', severity: 'FAIL', message: `Check JSON format and write access for ${hooks}.` });
+    }
+    if (gemini.skill) report.warnings.push({ check: 'gemini.skill', severity: 'WARN',
+      message: `Existing skill at ${skillFile} will be backed up before replacement if different.` });
+  }
 
   const node = sat ? checkSatelliteNode(opts.nodeVersion) : checkNode(opts.nodeVersion);
   report.runtime.node = node.node;

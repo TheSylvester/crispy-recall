@@ -89,7 +89,7 @@ function parseTolerant(raw: string): SettingsShape {
   }
 }
 
-function serialize(obj: SettingsShape, raw: string | null): string {
+export function serialize(obj: SettingsShape, raw: string | null): string {
   const indent = raw ? detectIndent(raw) : 2;
   const ending = raw ? detectLineEnding(raw) : '\n';
   const body = JSON.stringify(obj, null, indent);
@@ -102,7 +102,7 @@ function serialize(obj: SettingsShape, raw: string | null): string {
 
 /** Own only a direct two-token invocation, including the legacy unquoted form.
  * Shell wrappers and commands that merely mention our script belong to users. */
-function isRecallCommand(cmd: string | undefined): boolean {
+export function isRecallCommand(cmd: string | undefined): boolean {
   if (typeof cmd !== 'string') return false;
   const m = /^\s*(?:"([^"\r\n]+)"|([^\s"'`;|&<>$()]+))\s+(?:"([^"\r\n]+)"|([^\s"'`;|&<>$()]+))\s*$/.exec(cmd);
   if (!m) return false;
@@ -121,6 +121,10 @@ function findRecallEntry(arr: HookEntry[]): { entry: HookEntry; cmd: HookCommand
     if (cmd) return { entry, cmd };
   }
   return null;
+}
+
+export function stopCommand(script: string): string {
+  return `"${stableNodePath()}" "${script}"`;
 }
 
 function makeEntry(command: string): HookEntry {
@@ -148,8 +152,7 @@ export function mergeStopHook(filePath: string, hookScriptPath: string): MergeRe
   // path-based (matches stop-hook.js + a recall marker), so it still recognizes
   // this pinned form and heals a stale command in place (idempotent when the
   // pinned node is unchanged; rewrites on an ABI/node-path change).
-  const nodePath = stableNodePath();
-  const desiredCommand = `"${nodePath}" "${hookScriptPath}"`;
+  const desiredCommand = stopCommand(hookScriptPath);
   const exists = existsSync(filePath);
   const raw = exists ? readFileSync(filePath, 'utf-8') : null;
   const obj: SettingsShape = raw && raw.trim().length > 0 ? parseTolerant(raw) : {};

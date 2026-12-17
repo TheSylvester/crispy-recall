@@ -7,7 +7,7 @@
  * NVIDIA probe forced absent (Apple Silicon still uses built-in Metal).
  * Then reverses it with runUninstall and asserts a clean state.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync,
 } from 'node:fs';
@@ -17,6 +17,8 @@ import { _setTestRoot, binDir, modelsDir, dbPath } from '../../src/paths.js';
 import { _resetDb } from '../../src/db.js';
 import { runInstall } from '../../src/installer/install.js';
 import { runUninstall } from '../../src/installer/uninstall.js';
+import { geminiHooksPath, geminiSkillPath, editGeminiHook, inspectGemini } from '../../src/installer/gemini.js';
+import { dirname } from 'node:path';
 import { readConfig } from '../../src/installer/config.js';
 
 // Metal is included in the Apple Silicon binary; only NVIDIA detection is injected.
@@ -53,6 +55,17 @@ beforeAll(() => {
   mkdirSync(join(recallHome, 'bin'), { recursive: true });
   mkdirSync(join(recallHome, 'models'), { recursive: true });
 
+  vi.stubEnv('RECALL_HOME', recallHome);
+  vi.stubEnv('RECALL_REMOTE_ROOT', join(sandbox, 'remote'));
+  vi.stubEnv('GEMINI_HOME', join(sandbox, '.gemini'));
+  expect(inspectGemini()).toBeUndefined();
+  mkdirSync(join(sandbox, '.gemini', 'antigravity-cli'), { recursive: true });
+  mkdirSync(dirname(geminiSkillPath()), { recursive: true });
+  writeFileSync(geminiSkillPath(), 'hand-written');
+  writeFileSync(geminiHooksPath(), JSON.stringify({
+    herdr: { Stop: [{ command: 'keep' }] },
+    recall: { enabled: false, Stop: [{ type: 'command', command: 'node /old/.recall/bin/stop-hook.js' }] },
+  }));
   restore = _setTestRoot(recallHome);
   writeFileSync(join(binDir(), 'llama-embedding'), 'dummy');
   writeFileSync(join(modelsDir(), 'nomic-embed-text-v1.5.Q8_0.gguf'), 'dummy-model');
@@ -79,6 +92,7 @@ beforeAll(() => {
 });
 
 afterAll(() => {
+  vi.unstubAllEnvs();
   restore?.();
   _resetDb();
   if (prevClaude === undefined) delete process.env['CLAUDE_CONFIG_DIR']; else process.env['CLAUDE_CONFIG_DIR'] = prevClaude;
@@ -128,6 +142,17 @@ describe('install-roundtrip', () => {
     expect(codexHooks.hooks.PreToolUse[0].hooks[0].command).toBe('codex-keep-me');
     expect(existsSync(join(codexDir, 'skills', 'recall', 'SKILL.md'))).toBe(true);
 
+    expect(res.selected).toEqual(expect.arrayContaining(['gemini-hook', 'gemini-skill']));
+    expect(inspectGemini()?.status).toBe('disabled');
+    const hooks = JSON.parse(readFileSync(geminiHooksPath(), 'utf8'));
+    expect(hooks.herdr.Stop[0].command).toBe('keep');
+    expect(hooks.recall.Stop).toEqual([{ type: 'command', command: expect.stringContaining(join(binDir(), 'stop-hook.js')), timeout: 10 }]);
+    expect(editGeminiHook(geminiHooksPath(), join(binDir(), 'stop-hook.js')).changed).toBe(false);
+    expect(readFileSync(geminiSkillPath(), 'utf8')).toContain('Antigravity CLI');
+    const skillDir = dirname(geminiSkillPath());
+    const backup = readdirSync(skillDir).find(f => f.startsWith('SKILL.md.bak.'))!;
+    expect(readdirSync(dirname(geminiHooksPath())).some(f => f.startsWith('hooks.json.bak.'))).toBe(true);
+
     // backup file written before the edit
     expect(readdirSync(claudeDir).some((f) => f.startsWith('settings.json.bak.'))).toBe(true);
     expect(readdirSync(codexDir).some((f) => f.startsWith('hooks.json.bak.'))).toBe(true);
@@ -138,6 +163,11 @@ describe('install-roundtrip', () => {
 
     // ---- uninstall ----
     const un = runUninstall({});
+    expect(existsSync(geminiSkillPath())).toBe(false);
+    expect(readFileSync(join(skillDir, backup), 'utf8')).toBe('hand-written');
+    expect(JSON.parse(readFileSync(geminiHooksPath(), 'utf8'))).toEqual({
+      herdr: hooks.herdr, recall: { enabled: false },
+    });
     expect(existsSync(join(claudeDir, 'skills', 'recall'))).toBe(false);
     expect(existsSync(join(codexDir, 'skills', 'recall'))).toBe(false);
     const afterSettings = JSON.parse(readFileSync(join(claudeDir, 'settings.json'), 'utf-8'));

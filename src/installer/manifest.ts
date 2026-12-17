@@ -25,6 +25,15 @@ export interface ManifestItem {
   defaultSelected: boolean;
 }
 
+function geminiItems(report: PreflightReport): ManifestItem[] {
+  if (!report.gemini) return [];
+  const { hooks, skillFile } = report.gemini.paths;
+  return [
+    { key: 'gemini-hook', label: `Add Gemini Stop to ${hooks}`, detail: 'Antigravity CLI detected', mandatory: true, defaultSelected: true },
+    { key: 'gemini-skill', label: `Install the recall skill at ${skillFile}`, detail: 'backs up a differing copy', mandatory: true, defaultSelected: true },
+  ];
+}
+
 /** Build the action manifest from a pre-flight report. */
 export function buildManifest(report: PreflightReport): ManifestItem[] {
   const items: ManifestItem[] = [];
@@ -79,6 +88,7 @@ export function buildManifest(report: PreflightReport): ManifestItem[] {
   }
 
   // ---- OPT-OUT ----
+  items.push(...geminiItems(report));
   items.push({
     key: 'claudemd',
     label: 'Update ~/.claude/CLAUDE.md so Claude knows about Recall',
@@ -158,6 +168,7 @@ export function buildSatelliteManifest(report: PreflightReport): ManifestItem[] 
     });
   }
 
+  items.push(...geminiItems(report));
   items.push({
     key: 'claudemd',
     label: 'Update ~/.claude/CLAUDE.md so Claude knows about Recall',

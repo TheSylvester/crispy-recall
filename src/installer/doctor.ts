@@ -8,6 +8,7 @@
  * @module installer/doctor
  */
 
+import { printGemini, type GeminiStatus } from './gemini.js';
 import type { TranscriptVendor } from '../recall/transcript-layout.js';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { join, isAbsolute } from 'node:path';
@@ -115,6 +116,7 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<number> {
 // ---------------------------------------------------------------------------
 
 export interface SatelliteDoctorReport {
+  gemini?: GeminiStatus;
   mode: 'satellite';
   hubUrl: string;
   host: string;
@@ -216,6 +218,7 @@ async function runSatelliteDoctor(sat: SatelliteConfig, opts: DoctorOptions): Pr
 
   const out: SatelliteDoctorReport = {
     mode: 'satellite',
+    gemini: report.gemini,
     hubUrl: sat.hubUrl,
     host: report.satellite?.host || sat.host,
     hubReachable,
@@ -241,6 +244,7 @@ async function runSatelliteDoctor(sat: SatelliteConfig, opts: DoctorOptions): Pr
   } else {
     console.log('recall doctor (satellite)');
     console.log('=========================');
+    printGemini(out.gemini);
     console.log(`Hub:                ${out.hubUrl}  host=${out.host || 'unknown'}`);
     console.log(`hub reachable:      ${out.hubReachable ? 'yes' : 'no'}`);
     console.log(`auth ok:            ${out.authOk ? 'yes' : 'no'}`);
@@ -788,6 +792,7 @@ function printTable(report: PreflightReport, embedderMode: 'gpu' | 'cpu', fallba
   console.log(`Platform:   ${report.platform.os}/${report.platform.arch}${report.platform.isWsl ? ' (WSL)' : ''}  [${ok(report.platform.ok)}]`);
   console.log(`Claude:     ${report.claude.status}  hooks=${report.claude.existingHooks}  install=${report.claude.existingInstall}  [${ok(report.claude.ok)}]`);
   console.log(`Codex:      ${report.codex ? `${report.codex.status} [${ok(report.codex.ok)}]` : 'not detected'}`);
+  printGemini(report.gemini);
   console.log(`Node:       ${report.runtime.node}`);
   console.log(`Disk:       ${report.runtime.disk}`);
   console.log(`Network:    ${report.runtime.network}`);

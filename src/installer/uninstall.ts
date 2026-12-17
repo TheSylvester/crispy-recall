@@ -8,7 +8,8 @@
  * @module installer/uninstall
  */
 
-import { existsSync, rmSync } from 'node:fs';
+import { editGeminiHook, GEMINI_SKILL_MARKER, geminiHooksPath, geminiSkillPath } from './gemini.js';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { removeStopHook, removeStatusLine } from './settings-merge.js';
 import { clearStatuslineConfig, satelliteTokenPath } from './config.js';
@@ -39,6 +40,17 @@ export function runUninstall(opts: UninstallOptions = {}): UninstallResult {
     if (result.changed) removed.push(path);
     if (result.backup) process.stderr.write(`Hook backup: ${result.backup}\n`);
   }
+
+  // A hand-written Gemini skill or backup may share this directory.
+  const skill = geminiSkillPath();
+  if (existsSync(skill) && readFileSync(skill, 'utf8').trimEnd().endsWith(GEMINI_SKILL_MARKER)) {
+    rmSync(skill);
+    removed.push(skill);
+  }
+  const hooks = geminiHooksPath();
+  const result = editGeminiHook(hooks);
+  if (result.changed) removed.push(hooks);
+  if (result.backup) process.stderr.write(`Hook backup: ${result.backup}\n`);
 
   // CLAUDE.md / AGENTS.md nudge.
   if (removeNudge(claudeMdPath()).changed) removed.push(claudeMdPath());

@@ -13,6 +13,7 @@
  * @module installer/install
  */
 
+import { editGeminiHook, GEMINI_SKILL_MARKER, geminiHooksPath } from './gemini.js';
 import {
   intro, outro, note, log as clog, spinner, confirm, isCancel,
 } from '@clack/prompts';
@@ -166,9 +167,9 @@ function recallBinCommand(): string {
 // ---------------------------------------------------------------------------
 
 /** Write the recall skill from the template with $RECALL_BIN substituted. */
-function writeSkill(targetPath: string, templatePath: string, runnable: string): boolean {
+function writeSkill(targetPath: string, templatePath: string, runnable: string, marker = ''): boolean {
   const template = readFileSync(templatePath, 'utf-8');
-  const body = template.replaceAll('$RECALL_BIN', runnable);
+  const body = template.replaceAll('$RECALL_BIN', runnable) + (marker ? `\n${marker}\n` : '');
   mkdirSync(dirname(targetPath), { recursive: true });
   if (existsSync(targetPath)) {
     if (readFileSync(targetPath, 'utf-8') === body) return false;
@@ -176,6 +177,42 @@ function writeSkill(targetPath: string, templatePath: string, runnable: string):
   }
   writeFileSync(targetPath, body);
   return true;
+}
+
+function installIntegrations(report: PreflightReport, selected: Set<string>, opts: InstallOptions, filesWritten: string[]) {
+  const runnable = recallBinCommand();
+  const templatePath = resolveTemplatePath(opts.templatePath);
+  const hookScript = join(binDir(), 'stop-hook.js');
+
+  if (selected.has('skill')) {
+    if (writeSkill(claudeRecallSkillPath(), templatePath, runnable)) filesWritten.push(claudeRecallSkillPath());
+  }
+  if (selected.has('stop-hook')) {
+    const r = mergeStopHook(claudeSettingsPath(), hookScript);
+    if (r.changed) filesWritten.push(claudeSettingsPath());
+  }
+  if (report.codex && selected.has('codex-hook')) {
+    const r = mergeStopHook(codexHooksPath(), hookScript);
+    if (r.changed) filesWritten.push(codexHooksPath());
+  }
+  if (report.codex && selected.has('codex-skill')) {
+    if (writeSkill(codexRecallSkillPath(), templatePath, runnable)) filesWritten.push(codexRecallSkillPath());
+  }
+  if (selected.has('claudemd')) {
+    const r = applyNudge(claudeMdPath());
+    if (r.changed) filesWritten.push(claudeMdPath());
+  }
+  if (report.codex && selected.has('codex-agentsmd')) {
+    const r = applyNudge(codexAgentsPath());
+    if (r.changed) filesWritten.push(codexAgentsPath());
+  }
+  if (report.gemini) {
+    const { hooks, skillFile } = report.gemini.paths;
+    if (selected.has('gemini-hook') && editGeminiHook(hooks, hookScript).changed) filesWritten.push(hooks);
+    if (selected.has('gemini-skill') && writeSkill(skillFile, templatePath, runnable, GEMINI_SKILL_MARKER)) {
+      filesWritten.push(skillFile);
+    }
+  }
 }
 
 /** Result of staging: ok, or a hard abort with the user-facing remediation. */
@@ -567,6 +604,13 @@ export async function runInstall(opts: InstallOptions = {}): Promise<InstallResu
         if (r.changed) filesWritten.push(p);
         if (r.backup) say(`hook backup: ${r.backup}`);
       }
+      if (report.gemini && report.gemini.status !== 'disabled') {
+        const path = geminiHooksPath();
+        captureHookFile(path);
+        const result = editGeminiHook(path);
+        if (result.changed) filesWritten.push(path);
+        if (result.backup) say(`hook backup: ${result.backup}`);
+      }
       say('upgrade: quiesced Stop hooks before migration');
     }
 
@@ -786,33 +830,8 @@ export async function runInstall(opts: InstallOptions = {}): Promise<InstallResu
       }
     } catch { /* advisory only — never block an install */ }
 
-    // ---- 7. Claude / Codex filesystem edits (LAST) ----
-    const runnable = recallBinCommand();
-    const templatePath = resolveTemplatePath(opts.templatePath);
-    const hookScript = join(binDir(), 'stop-hook.js');
-
-    if (selected.has('skill')) {
-      if (writeSkill(claudeRecallSkillPath(), templatePath, runnable)) filesWritten.push(claudeRecallSkillPath());
-    }
-    if (selected.has('stop-hook')) {
-      const r = mergeStopHook(claudeSettingsPath(), hookScript);
-      if (r.changed) filesWritten.push(claudeSettingsPath());
-    }
-    if (report.codex && selected.has('codex-hook')) {
-      const r = mergeStopHook(codexHooksPath(), hookScript);
-      if (r.changed) filesWritten.push(codexHooksPath());
-    }
-    if (report.codex && selected.has('codex-skill')) {
-      if (writeSkill(codexRecallSkillPath(), templatePath, runnable)) filesWritten.push(codexRecallSkillPath());
-    }
-    if (selected.has('claudemd')) {
-      const r = applyNudge(claudeMdPath());
-      if (r.changed) filesWritten.push(claudeMdPath());
-    }
-    if (report.codex && selected.has('codex-agentsmd')) {
-      const r = applyNudge(codexAgentsPath());
-      if (r.changed) filesWritten.push(codexAgentsPath());
-    }
+    // ---- 7. Harness filesystem edits (LAST) ----
+    installIntegrations(report, selected, opts, filesWritten);
     // statusLine (opt-in, Claude-only): write ONLY into an empty slot; for a
     // foreign status line print both options and change nothing.
     if (opts.noStatusline) {
@@ -1114,31 +1133,7 @@ async function runSatelliteInstall(
     }
 
     // ---- 6. Hooks + skill (the command string is unchanged from a hub install) ----
-    const runnable = recallBinCommand();
-    const templatePath = resolveTemplatePath(opts.templatePath);
-    const hookScript = join(binDir(), 'stop-hook.js');
-    if (selected.has('skill')) {
-      if (writeSkill(claudeRecallSkillPath(), templatePath, runnable)) filesWritten.push(claudeRecallSkillPath());
-    }
-    if (selected.has('stop-hook')) {
-      const r = mergeStopHook(claudeSettingsPath(), hookScript);
-      if (r.changed) filesWritten.push(claudeSettingsPath());
-    }
-    if (report.codex && selected.has('codex-hook')) {
-      const r = mergeStopHook(codexHooksPath(), hookScript);
-      if (r.changed) filesWritten.push(codexHooksPath());
-    }
-    if (report.codex && selected.has('codex-skill')) {
-      if (writeSkill(codexRecallSkillPath(), templatePath, runnable)) filesWritten.push(codexRecallSkillPath());
-    }
-    if (selected.has('claudemd')) {
-      const r = applyNudge(claudeMdPath());
-      if (r.changed) filesWritten.push(claudeMdPath());
-    }
-    if (report.codex && selected.has('codex-agentsmd')) {
-      const r = applyNudge(codexAgentsPath());
-      if (r.changed) filesWritten.push(codexAgentsPath());
-    }
+    installIntegrations(report, selected, opts, filesWritten);
     if (filesWritten.length !== new Set(filesWritten).size) {
       filesWritten.splice(0, filesWritten.length, ...new Set(filesWritten));
     }

@@ -1,5 +1,5 @@
 /**
- * Stop Hook — Claude Code / Codex Stop event entry point.
+ * Stop Hook — Claude Code / Codex / Gemini Stop event entry point.
  *
  * Reads the Stop payload from stdin, resolves the finished transcript (including
  * Codex's separate SubagentStop transcript), and ingests its messages into the
@@ -16,8 +16,9 @@ import { deriveProjectKey } from "../recall/project-key.js";
 import { readSatelliteConfig } from "../installer/config.js";
 import { getDb } from "../db.js";
 import { binDir, dbPath, logsDir } from "../paths.js";
-import { codexRoot } from "../recall/transcript-roots.js";
-import { appendFileSync, mkdirSync } from "fs";
+import { geminiConversationId, type TranscriptVendor } from "../recall/transcript-layout.js";
+import { canonicalPath, codexRoot } from "../recall/transcript-roots.js";
+import { appendFileSync, mkdirSync, writeSync } from "fs";
 import { spawn } from "child_process";
 import { join } from "path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -52,7 +53,8 @@ export async function retryBusyIngest<T extends { error?: string }>(operation: (
 export function vendorForTranscript(
   transcriptPath: string,
   codexHome = codexRoot(),
-): 'claude' | 'codex' {
+): TranscriptVendor {
+  if (geminiConversationId(transcriptPath)) return 'gemini';
   const p = transcriptPath.replace(/\\/g, '/');
   const root = codexHome?.replace(/\\/g, '/').replace(/\/$/, '');
   const underCodexHome = root ? p === root || p.startsWith(`${root}/`) : false;
@@ -66,6 +68,20 @@ export interface StopHookPayload {
   stop_hook_active?: boolean;
   agent_id?: string;
   agent_transcript_path?: string | null;
+}
+
+// agy names the child directly. Translate to the existing SubagentStop shape
+// at the boundary so local and satellite ingestion see identical evidence.
+export function normalizeGeminiStop(data: Record<string, unknown>): StopHookPayload | null {
+  const { conversationId, rootConversationId, transcriptPath, cwd } = data;
+  if (typeof transcriptPath !== 'string' || typeof conversationId !== 'string' || !conversationId) return null;
+  const path = canonicalPath(transcriptPath);
+  if (geminiConversationId(path) !== conversationId) return null;
+  const project = typeof cwd === 'string' ? { cwd } : {};
+  if (typeof rootConversationId === 'string' && rootConversationId && rootConversationId !== conversationId) {
+    return { session_id: rootConversationId, agent_transcript_path: path, ...project };
+  }
+  return { session_id: conversationId, transcript_path: path, ...project };
 }
 
 export interface IngestTarget {
@@ -100,7 +116,7 @@ export function resolveIngestTarget(payload: StopHookPayload): IngestTarget | nu
   if (payload.agent_id != null && typeof payload.agent_id !== 'string') return null;
   if (payload.agent_transcript_path) {
     const transcriptPath = payload.agent_transcript_path;
-    const base = transcriptPath.replace(/\\/g, '/').split('/').pop()!.replace(/\.jsonl$/i, '');
+    const base = geminiConversationId(transcriptPath) ?? transcriptPath.replace(/\\/g, '/').split('/').pop()!.replace(/\.jsonl$/i, '');
     if (!base) return null;
     return {
       sessionId: base,
@@ -134,6 +150,13 @@ async function runStopHook(): Promise<void> {
   let payload: StopHookPayload;
   try { payload = JSON.parse(data); } catch { process.exit(0); }
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) process.exit(0);
+  if ('conversationId' in payload || 'hookEventName' in payload) {
+    // agy requires a JSON object even on a no-op. Flush before any exit(0).
+    writeSync(1, '{}\n');
+    const normalized = normalizeGeminiStop(payload as Record<string, unknown>);
+    if (!normalized) return;
+    payload = normalized;
+  }
   if (payload.stop_hook_active) process.exit(0); // recursion guard
   const target = resolveIngestTarget(payload);
   if (!target) process.exit(0);
