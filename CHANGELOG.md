@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-16
 
 - Added Gemini (Antigravity CLI) transcript search, session reads, backfill,
   Stop hook, skill installation and hub sync. Use `--vendor gemini` with
