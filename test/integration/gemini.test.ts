@@ -7,7 +7,7 @@ import Database from 'better-sqlite3';
 import { closeDb, getDb } from '../../src/db.js';
 import { dbPath } from '../../src/paths.js';
 import { listAllSessions } from '../../src/session-manager-shim.js';
-import { readTurnContent, listSessions } from '../../src/recall/memory-queries.js';
+import { listSessions } from '../../src/recall/memory-queries.js';
 import { mtimeScan, sessionIdFromPath } from '../../src/recall/mtime-scan.js';
 import { ingestSessionMessages } from '../../src/recall/message-ingest.js';
 import { repairMessages } from '../../src/recall/repair-messages.js';
@@ -44,8 +44,6 @@ it('orders steps, preserves quoted tags and omits metadata, tools, thoughts and 
     { ...reply, type: 'RUN_COMMAND' }, { ...reply, source: 'SYSTEM' }, { ...reply, content: ' ' },
     { source: 'USER_EXPLICIT', type: 'USER_INPUT', step_index: 3, content: '<USER_SETTINGS_CHANGE>junk</USER_SETTINGS_CHANGE>' },
   ].map(r => JSON.stringify(r))].join('\n'));
-  expect(readTurnContent(file, Buffer.byteLength(prefix))).toEqual({ userPrompt: prompt, assistantResponse: 'héllo' });
-  expect(readTurnContent(file, 0)).toBeNull();
   expect(await scan()).toMatchObject({ ingested: 1, failed: 0 });
   expect(db().all('SELECT message_text FROM messages ORDER BY message_seq').map(r => r.message_text)).toEqual([prompt, 'héllo']);
 });
@@ -82,7 +80,7 @@ it('adopts the first URI and goes cold when parent evidence becomes available', 
   summaries.exec('CREATE TABLE conversation_summaries(conversation_id, workspace_uris, parent_conversation_id)');
   summaries.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)').run('demo', '["file:///C:/My%20Project","file:///ignored"]', 'parent');
   summaries.close();
-  await repairMessages();
+  expect(await scan()).toMatchObject({ ingested: 1 });
   expect(db().get('SELECT * FROM messages')).toMatchObject({ project_id: 'c:/My Project', retrieval_class: 'agent' });
   expect(db().get('SELECT * FROM session_provenance')).toMatchObject({ parent_session_id: 'parent' });
   expect(listSessions(dbPath())).toHaveLength(0);
@@ -92,6 +90,7 @@ it('survives a changed summaries schema', async () => {
   new Database(join(geminiRoot(), 'conversation_summaries.db')).close();
   expect(await scan()).toMatchObject({ ingested: 1, failed: 0 });
   expect(db().get('SELECT * FROM messages')).toMatchObject({ project_id: null, retrieval_class: 'hot' });
+  expect(db().all('SELECT * FROM ingest_watermark')).toHaveLength(0);
 });
 
 it('the bundled Stop hook acknowledges a child, records its root and ignores truncated siblings', () => {
@@ -118,8 +117,36 @@ it('does not block indexing when agy holds an exclusive summaries lock', async (
   const summaries = new Database(join(geminiRoot(), 'conversation_summaries.db'));
   try {
     summaries.exec('CREATE TABLE conversation_summaries(conversation_id, workspace_uris, parent_conversation_id)');
+    summaries.exec("INSERT INTO conversation_summaries VALUES ('demo', NULL, 'direct')");
     summaries.exec('BEGIN EXCLUSIVE');
     expect(await scan()).toMatchObject({ failed: 0, ingested: 1 });
     expect(db().get('SELECT project_id FROM messages').project_id).toBeNull();
+  } finally { summaries.close(); }
+  expect(db().all('SELECT * FROM ingest_watermark')).toHaveLength(0);
+  expect(await scan()).toMatchObject({ ingested: 1 });
+  expect(db().get('SELECT parent_session_id FROM session_provenance').parent_session_id).toBe('direct');
+  expect(await scan()).toMatchObject({ unchanged: 1 });
+});
+
+it('checks a missing row again after an uncheckpointed WAL insert in the transcript tree', async () => {
+  const root = geminiRoot();
+  const summaries = new Database(join(root, 'conversation_summaries.db'));
+  const customScan = () => mtimeScan({ roots: [{ vendor: 'gemini', root }] });
+  vi.stubEnv('GEMINI_HOME', join(dir, 'different'));
+  try {
+    summaries.exec('PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries(conversation_id, workspace_uris, parent_conversation_id)');
+    const hook = { isSubagent: true, payloadSessionId: 'root' };
+    const ingest = () => ingestSessionMessages('demo', file, 'gemini', { hook });
+    const parent = () => db().get('SELECT parent_session_id FROM session_provenance').parent_session_id;
+    await ingest();
+    expect(parent()).toBe('root');
+    expect(await customScan()).toMatchObject({ ingested: 1 });
+    expect(await customScan()).toMatchObject({ unchanged: 1 });
+    summaries.exec("INSERT INTO conversation_summaries VALUES ('demo', NULL, 'direct')");
+    expect(await customScan()).toMatchObject({ ingested: 1 });
+    expect(parent()).toBe('direct');
+    await ingest();
+    expect(parent()).toBe('direct');
+    expect(await customScan()).toMatchObject({ unchanged: 1 });
   } finally { summaries.close(); }
 });

@@ -26,6 +26,8 @@ export interface MirrorMeta {
   cwd?: string;
   /** Project key derived on the satellite (absent when there is no cwd). */
   key?: string;
+  /** Direct parent from the satellite summary. The Stop hook may know only the root. */
+  parent?: string;
   /** Hook classification evidence forwarded from the satellite Stop hook. */
   hook?: { payloadSessionId?: string; agentId?: string; isSubagent: boolean };
   updatedAt: string;
@@ -59,6 +61,7 @@ export function readMirrorMeta(transcriptPath: string): MirrorMeta | null {
   const m = parsed as Record<string, unknown>;
   if (m['v'] !== 1) return null;
   if (m['key'] !== undefined && typeof m['key'] !== 'string') return null;
+  if (m['parent'] !== undefined && typeof m['parent'] !== 'string') return null;
   if (m['cwd'] !== undefined && typeof m['cwd'] !== 'string') return null;
   return parsed as MirrorMeta;
 }

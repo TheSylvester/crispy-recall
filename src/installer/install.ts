@@ -47,6 +47,7 @@ import {
   writeStatuslineConfig, clearStatuslineConfig, readConfig,
   readSatelliteConfig, writeSatelliteConfig, satelliteTokenPath,
 } from './config.js';
+import { backfillVendors } from './vendor-backfill.js';
 import { writeSkill } from './skill.js';
 import { stableNodePath } from './stable-node.js';
 import {
@@ -770,6 +771,11 @@ export async function runInstall(opts: InstallOptions = {}): Promise<InstallResu
         };
       }
     }
+
+    // Only adds missing provenance. Run after both identity migrations.
+    const vendors = backfillVendors(getDb(dbPath()));
+    if (vendors.inserted) say(`restored vendor metadata for ${vendors.inserted} sessions`);
+    if (vendors.unresolved) say(`warning: ${vendors.unresolved} sessions lack a unique transcript path and remain outside --vendor filters`);
 
     // ---- 6.9 Project-key backfill notice (upgrade path) ----
     // Never run here: the backfill spawns git per distinct project_id and is

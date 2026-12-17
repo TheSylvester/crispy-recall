@@ -28,6 +28,7 @@ import { ingestSessionMessages } from '../../src/recall/message-ingest.js';
 import { mtimeScan } from '../../src/recall/mtime-scan.js';
 import { runPushIngest, type PushIngestDeps, type PushIngestJob } from '../../src/hub/ingest-queue.js';
 import { mirrorFilePath, mirrorRoots, mirrorVendorRoot, writeSidecar } from '../../src/hub/mirror.js';
+import { metaToSidecar } from '../../src/hub/protocol.js';
 import { runMirrorSweep } from '../../src/hub/sweep.js';
 import { startHubServer } from '../../src/hub/server.js';
 import { issueHubToken } from '../../src/hub/tokens.js';
@@ -73,7 +74,7 @@ function stageMirror(host: string, rel: string, body: string, meta: PushIngestJo
   const abs = mirrorFilePath(host, vendor, rel);
   mkdirSync(join(abs, '..'), { recursive: true });
   writeFileSync(abs, body);
-  writeSidecar(abs, { host, ...(meta.cwd !== undefined ? { cwd: meta.cwd } : {}), ...(meta.key !== undefined ? { key: meta.key } : {}), ...(meta.hook ? { hook: meta.hook } : {}), updatedAt: new Date().toISOString(), v: 1 });
+  writeSidecar(abs, metaToSidecar(host, meta, new Date().toISOString()));
   const st = statSync(abs);
   return { host, vendor, rel, abs, mtimeInt: Math.floor(st.mtimeMs), size: st.size, meta, reset: false };
 }
@@ -702,7 +703,7 @@ it('a Gemini mirror sweep recovers project and parent from the sidecar alone', a
   const rel = `brain/${sid}/.system_generated/logs/transcript_full.jsonl`;
   const body = JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', step_index: 1, content: 'example' });
   const job = stageMirror('agy', rel, body, {
-    cwd: '/sat', key: 'path:/sat', hook: { isSubagent: true, payloadSessionId: 'parent' },
+    cwd: '/sat', key: 'path:/sat', parent: 'parent', hook: { isSubagent: true, payloadSessionId: 'root' },
   }, 'gemini');
   await runMirrorSweep();
   const db = getDb(dbPath());

@@ -12,7 +12,7 @@
  * @module cli/push-pending
  */
 
-import { geminiConversationId } from '../recall/transcript-layout.js';
+import { layouts, transcriptVendors } from '../recall/transcript-layout.js';
 import { runPush, type PushHookMeta } from '../satellite/push.js';
 
 function flagValue(argv: string[], name: string): string | undefined {
@@ -31,11 +31,12 @@ export function parsePushArgv(argv: string[]): Parameters<typeof runPush>[0] {
       if (parsed && typeof parsed === 'object' && typeof parsed.isSubagent === 'boolean') hook = parsed;
     } catch { /* an unparseable hook blob is not worth failing a push over */ }
   }
+  const layout = named && transcriptVendors.map(v => layouts[v]).find(l => l.conversationId?.(named));
   return {
     ...(named ? { named } : {}),
     // Only Stop knows an agy session's cwd and parent. A concurrent sweep
     // cannot substitute for this named push.
-    ...(named && geminiConversationId(named) ? { lockWaitMs: 5000, proceedWithoutLock: true } : {}),
+    ...(layout && layout.namedPush),
     ...(cwd ? { cwd } : {}),
     ...(hook ? { hook } : {}),
     ...(argv.includes('--full') ? { full: true } : {}),

@@ -198,7 +198,7 @@ recall --blame src/foo.ts:42 src/bar.ts:10-20 --limit 20
 
 Matching is structural: recall compares edits recorded in sessions with commit diffs instead of guessing from timestamps. A commit message summarizes intent; the conversation holds the reasoning, tradeoffs, and rejected alternatives.
 
-Commit and blame attribution scans local Claude Code edits and Codex `apply_patch` records. It compares recorded changes with git diffs; edits made by arbitrary shell commands may not carry enough structured evidence for attribution.
+Commit and blame attribution scans local Claude Code edits and Codex `apply_patch` records. It does not scan Gemini transcripts. Edits made by arbitrary shell commands may lack enough structured evidence for attribution.
 
 **`git blame` tells you who. `recall --blame` tells you why.**
 

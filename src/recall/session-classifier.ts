@@ -28,7 +28,7 @@
  * @module recall/session-classifier
  */
 
-import { geminiConversationId, type TranscriptVendor } from './transcript-layout.js';
+import { layouts, type TranscriptVendor } from './transcript-layout.js';
 import { getDb } from '../db.js';
 import { dbPath } from '../paths.js';
 import { log } from '../log.js';
@@ -58,7 +58,7 @@ export interface SessionClassification {
   /** Alternate identifiers that must resolve to the canonical id. */
   aliases: string[];
   /** Which evidence decided the classification (logging/tests). */
-  evidence: 'stored' | 'hook' | 'claude-path' | 'claude-name' | 'codex-meta' | 'gemini-summary' | 'default-root';
+  evidence: 'stored' | 'hook' | 'claude-path' | 'claude-name' | 'codex-meta' | 'direct-parent' | 'default-root';
   /** Set when a child is known to be a subagent but no canonical id can be
    *  derived — callers must SKIP the ingest, never guess. */
   unresolvable?: boolean;
@@ -70,7 +70,7 @@ export interface ClassifyArgs {
   transcriptPath: string;
   vendor: TranscriptVendor;
   hook?: HookContext;
-  geminiParent?: string;
+  parentEvidence?: string;
 }
 
 // ============================================================================
@@ -135,11 +135,11 @@ export function classifySession(args: ClassifyArgs): SessionClassification {
   //    fall through to vendor classification so the leaf goes cold. The
   //    reverse (stored 'agent' + rootish evidence) never downgrades.
   const stored = lookupStoredProvenance(transcriptPath);
-  if (stored && !(stored.kind !== 'agent' && (hook?.isSubagent || args.geminiParent))) {
+  if (stored && !(stored.kind !== 'agent' && (hook?.isSubagent || args.parentEvidence))) {
     return {
       kind: stored.kind === 'agent' ? 'agent' : 'root',
       canonicalSessionId: stored.session_id,
-      parentSessionId: stored.parent_session_id,
+      parentSessionId: args.parentEvidence ?? stored.parent_session_id,
       agentDepth: null,
       agentMeta: null,
       aliases: aliasCandidates(stored.session_id, sessionId, hook),
@@ -150,14 +150,14 @@ export function classifySession(args: ClassifyArgs): SessionClassification {
   switch (vendor) {
     case 'claude': return classifyClaude(sessionId, normPath, base, hook);
     case 'codex': return classifyCodex(sessionId, transcriptPath, base, hook);
-    case 'gemini': {
-      const id = geminiConversationId(normPath) ?? sessionId;
-      const parent = args.geminiParent ?? (hook?.isSubagent ? hook.payloadSessionId : undefined);
+    default: {
+      const id = layouts[vendor].conversationId?.(normPath) ?? sessionId;
+      const parent = args.parentEvidence ?? (hook?.isSubagent ? hook.payloadSessionId : undefined);
       return {
         kind: parent || hook?.isSubagent ? 'agent' : 'root',
         canonicalSessionId: id, parentSessionId: parent ?? null,
         agentDepth: null, agentMeta: null, aliases: [],
-        evidence: args.geminiParent ? 'gemini-summary' : hook ? 'hook' : 'default-root',
+        evidence: args.parentEvidence ? 'direct-parent' : hook ? 'hook' : 'default-root',
       };
     }
   }

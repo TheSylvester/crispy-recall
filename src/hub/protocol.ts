@@ -12,7 +12,7 @@
  * @module hub/protocol
  */
 
-import { geminiConversationId, isTranscriptVendor, layouts, type TranscriptVendor } from '../recall/transcript-layout.js';
+import { isTranscriptVendor, layouts, type TranscriptVendor } from '../recall/transcript-layout.js';
 import { HEX64_RE } from './hash.js';
 import type { MirrorMeta } from '../recall/mirror-meta.js';
 
@@ -122,7 +122,8 @@ export interface ManifestResponse {
 export interface AppendMeta {
   cwd?: string;
   key?: string;
-  hook?: { payloadSessionId?: string; agentId?: string; isSubagent: boolean };
+  hook?: MirrorMeta['hook'];
+  parent?: string;
   final?: boolean;
   reset?: boolean;
   /**
@@ -199,6 +200,7 @@ export function decodeMeta(header: string | undefined): AppendMeta | Error {
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return new Error('X-Recall-Meta must be a JSON object');
   const m = parsed as Record<string, unknown>;
+  if (m['parent'] !== undefined && typeof m['parent'] !== 'string') return new Error('X-Recall-Meta parent must be a string');
   if (m['cwd'] !== undefined && typeof m['cwd'] !== 'string') return new Error('X-Recall-Meta cwd must be a string');
   if (m['key'] !== undefined) {
     if (typeof m['key'] !== 'string') return new Error('X-Recall-Meta key must be a string');
@@ -220,6 +222,7 @@ export function decodeMeta(header: string | undefined): AppendMeta | Error {
     if (hh['agentId'] !== undefined && typeof hh['agentId'] !== 'string') return new Error('X-Recall-Meta hook.agentId must be a string');
   }
   const out: AppendMeta = {};
+  if (typeof m['parent'] === 'string' && m['parent'].trim()) out.parent = m['parent'].trim();
   if (typeof m['cwd'] === 'string') out.cwd = m['cwd'];
   if (typeof m['key'] === 'string') out.key = m['key'];
   if (m['hook'] !== undefined) {
@@ -242,6 +245,7 @@ export function metaToSidecar(host: string, meta: AppendMeta, updatedAt: string)
     host,
     ...(meta.cwd !== undefined ? { cwd: meta.cwd } : {}),
     ...(meta.key !== undefined ? { key: meta.key } : {}),
+    ...(meta.parent !== undefined ? { parent: meta.parent } : {}),
     ...(meta.hook !== undefined ? { hook: meta.hook } : {}),
     updatedAt,
     v: 1,
@@ -266,7 +270,8 @@ export function validateRelPath(
   if (segments.some((s) => s === '.' || s === '..')) return { ok: false, reason: 'path contains a . or .. segment' };
   const prefix = layouts[vendor].prefix + '/';
   if (!rel.startsWith(prefix)) return { ok: false, reason: `path must begin with ${prefix} for vendor ${vendor}` };
-  if (vendor === 'gemini' && (segments.length !== 5 || !geminiConversationId(rel))) {
+  const { strictRelPath } = layouts[vendor];
+  if (strictRelPath && !strictRelPath(rel)) {
     return { ok: false, reason: 'expected a full Antigravity transcript' };
   }
   return { ok: true };

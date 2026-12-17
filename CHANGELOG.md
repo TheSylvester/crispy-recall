@@ -13,6 +13,10 @@
 - Gemini installation recognizes existing Stop hooks across groups, keeps
   longer timeouts and defaults to 30 seconds. Unchanged skills no longer
   trigger a warning. Invalid Gemini hooks no longer interrupt uninstall.
+- Reinstalling restores missing vendor metadata from indexed paths so
+  `--vendor` includes older sessions. Gemini scans retry unavailable summaries
+  and pick up late workspace and parent records. Direct parents take priority
+  over the root conversation reported by Stop.
 
 ## 0.4.0 — 2026-09-11
 

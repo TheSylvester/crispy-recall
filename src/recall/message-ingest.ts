@@ -1,7 +1,5 @@
 import { readGeminiEntries } from '../adapters/gemini/transcript.js';
-import { geminiSummary } from '../adapters/gemini/summary.js';
-import { geminiRoot } from './transcript-roots.js';
-import type { TranscriptVendor } from './transcript-layout.js';
+import { layouts, type TranscriptVendor, type TranscriptEvidence } from './transcript-layout.js';
 import { recordEmbedFailure, recordEmbedSuccess, exhaustedEmbedMessageIds } from './embed-failures.js';
 /**
  * Message Ingest — Per-session message-level ingestion for the recall pipeline
@@ -75,6 +73,8 @@ export interface IngestResult {
 }
 
 export interface IngestOptions {
+  /** Scan already read this together with its watermark version. */
+  evidence?: TranscriptEvidence;
   projectId?: string;
   /** Pre-derived project key (spec §4.2). The Stop hook derives once from
    *  payload.cwd; the hub push handler passes the satellite's sidecar key.
@@ -208,15 +208,14 @@ export async function ingestSessionMessages(
   // 0. Classify FIRST — the canonical id must be resolved BEFORE the Codex
   //    adapter synthesizes message_ids from it (message_id is the dedup PK;
   //    ingesting one child under two identities would insert it twice).
-  // A Gemini mirror has no inline cwd or parent. On sweep/repair recover
-  // both from its own satellite sidecar, never the hub's summaries database.
+  const layout = layouts[vendor];
   const mirrored = isUnderRemoteRoot(transcriptPath);
   const sidecar = mirrored ? readMirrorMeta(transcriptPath) : null;
-  const hook = options?.hook ?? (vendor === 'gemini' ? sidecar?.hook : undefined);
-  const summary = vendor === 'gemini' && !mirrored && !hook
-    ? geminiSummary(geminiRoot(), sessionId) : undefined;
+  const hook = options?.hook ?? (layout.evidence ? sidecar?.hook : undefined);
+  // Mirrors carry their own evidence. Never consult a hub-local summary.
+  const evidence = mirrored ? sidecar : options?.evidence ?? layout.evidence?.read(transcriptPath, sessionId);
   const classification = classifySession({
-    geminiParent: summary?.parent,
+    parentEvidence: layout.evidence ? evidence?.parent : undefined,
     sessionId,
     transcriptPath,
     vendor,
@@ -278,9 +277,9 @@ export async function ingestSessionMessages(
   //    transcript's own entries (both Claude and Codex adapters carry it).
   //    Without this fallback every backfilled session lands with a NULL
   //    project_id and is invisible to project-scoped (default) recall search.
-  const rawProjectId = options?.projectId ?? (vendor === 'gemini'
-    ? summary?.cwd ?? sidecar?.cwd
-    : entriesCwd(rawEntries));
+  const rawProjectId = options?.projectId ?? (layout.cwdInTranscript
+    ? entriesCwd(rawEntries)
+    : evidence?.cwd);
   const projectId = rawProjectId ? normalizePath(rawProjectId) : null;
 
   //    project_key (spec §4.2): repo identity beside the cwd string. An

@@ -19,7 +19,8 @@
  * @module recall/mtime-scan
  */
 
-import { sessionIdFromPath, vendorPattern, type TranscriptVendor, type TranscriptRoot } from './transcript-layout.js';
+import { isUnderRemoteRoot } from './mirror-meta.js';
+import { layouts, sessionIdFromPath, vendorPattern, type TranscriptVendor, type TranscriptRoot } from './transcript-layout.js';
 import { glob } from 'glob';
 import { statSync } from 'node:fs';
 import { getDb } from '../db.js';
@@ -32,6 +33,7 @@ interface WatermarkRow {
   transcript_path: string;
   last_mtime: number;
   last_size: number;
+  evidence_version: string | null;
   vendor: TranscriptVendor;
 }
 
@@ -82,7 +84,16 @@ export async function mtimeScan(opts?: MtimeScanOptions): Promise<ScanResult> {
       try { stat = statSync(file); } catch { continue; }
       const known = watermarks.get(file);
       const mtimeInt = Math.floor(stat.mtimeMs);
-      if (known && known.last_mtime === mtimeInt && known.last_size === stat.size) {
+      const source = layouts[vendor].evidence;
+      const local = source && !isUnderRemoteRoot(file) ? source : undefined;
+      // Empty string marks a resolved row. NULL on an older watermark means
+      // evidence was never checked, so retry once even for a finished file.
+      const unchanged = known && known.last_mtime === mtimeInt && known.last_size === stat.size;
+      let version: string | undefined;
+      if (local && !(unchanged && known.evidence_version === '')) {
+        try { version = local.version(file); } catch { /* unreadable: retry next scan */ }
+      }
+      if (unchanged && (!local || known.evidence_version === '' || known.evidence_version === version)) {
         result.unchanged++;
         continue;
       }
@@ -110,7 +121,8 @@ export async function mtimeScan(opts?: MtimeScanOptions): Promise<ScanResult> {
         // failures too — otherwise the watermark would advance past a file that
         // never actually ingested, marking a corrupt transcript permanently
         // clean (it would only be retried if its mtime/size later changed).
-        const ingestResult = await ingestSessionMessages(sessionId, file, vendor);
+        const evidence = local?.read(file, sessionId);
+        const ingestResult = await ingestSessionMessages(sessionId, file, vendor, evidence ? { evidence } : undefined);
         if (ingestResult.error) {
           result.failed++;
           log({
@@ -121,14 +133,22 @@ export async function mtimeScan(opts?: MtimeScanOptions): Promise<ScanResult> {
           });
           continue;
         }
+        if (local && (version === undefined || evidence?.status === 'failed')) {
+          result.ingested++;
+          continue;
+        }
+        const waitForEvidence = evidence?.status === 'missing'
+          || (ingestResult.retrievalClass === 'agent' && !evidence?.parent);
+        const evidenceVersion = local ? (waitForEvidence ? version : '') : null;
         // Watermark advances ONLY after a successful ingest. On failure, the
         // next scan retries — advance-then-ingest would silently drop missed
         // turns on partial failure.
         db.run(
-          `INSERT INTO ingest_watermark (transcript_path, last_mtime, last_size, vendor)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(transcript_path) DO UPDATE SET last_mtime=excluded.last_mtime, last_size=excluded.last_size`,
-          [file, mtimeInt, stat.size, vendor],
+          `INSERT INTO ingest_watermark (transcript_path, last_mtime, last_size, vendor, evidence_version)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(transcript_path) DO UPDATE SET last_mtime=excluded.last_mtime, last_size=excluded.last_size,
+             evidence_version=excluded.evidence_version`,
+          [file, mtimeInt, stat.size, vendor, evidenceVersion],
         );
         result.ingested++;
       } catch {

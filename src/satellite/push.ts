@@ -36,7 +36,7 @@
  * @module satellite/push
  */
 
-import { vendorPattern, type TranscriptRoot } from '../recall/transcript-layout.js';
+import { layouts, vendorPattern, type TranscriptRoot } from '../recall/transcript-layout.js';
 import {
   appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync,
   statSync, unlinkSync, utimesSync, writeFileSync,
@@ -258,7 +258,7 @@ export function peekCwd(file: string): string | undefined {
 // runPush
 // ---------------------------------------------------------------------------
 
-export interface PushHookMeta { payloadSessionId?: string; agentId?: string; isSubagent: boolean }
+export type PushHookMeta = NonNullable<AppendMeta['hook']>;
 
 export interface PushOptions {
   /** Transcript the Stop hook just finished — pushed FIRST. */
@@ -435,7 +435,7 @@ async function pushVendor(
   // ---- enumerate ----
   // Match the resolver's spelling before containment and deduplication.
   // Only Gemini resolves symlinks in its root (e.g. /var → /private/var).
-  const named = opts.named && resolve(vr.vendor === 'gemini' ? canonicalPath(opts.named) : opts.named);
+  const named = opts.named && resolve(layouts[vr.vendor].canonicalRoot ? canonicalPath(opts.named) : opts.named);
   let swept: string[] = [];
   try {
     swept = await glob(vendorPattern(vr), { nodir: true });
@@ -445,7 +445,7 @@ async function pushVendor(
   const seen = new Set<string>();
   const files: Array<{ abs: string; rel: string; size: number; mtime: number; named: boolean }> = [];
   const consider = (abs: string, isNamed: boolean) => {
-    if (vr.vendor === 'gemini' && !validateRelPath(vr.vendor, relFor(vr.root, abs)).ok) return;
+    if (layouts[vr.vendor].strictRelPath && !validateRelPath(vr.vendor, relFor(vr.root, abs)).ok) return;
     const key = resolve(abs);
     if (seen.has(key)) return;
     let st;
@@ -459,7 +459,7 @@ async function pushVendor(
   for (const f of swept) consider(f, false);
 
   // Older hubs need no Gemini capability when we have nothing to offer.
-  if (vr.vendor === 'gemini' && !files.length) return out;
+  if (layouts[vr.vendor].optionalOnOldHub && !files.length) return out;
 
   // ---- manifest batches ----
   // An empty vendor still sends ONE empty manifest: that is how a satellite
@@ -588,10 +588,10 @@ async function sendManifestBatch(
     return { kind: 'skipped', fullSweepDue: false };
   }
 
-  if (vr.vendor === 'gemini' && res.status === 400) {
+  if (layouts[vr.vendor].optionalOnOldHub && res.status === 400) {
     // Wire v1 predates this vendor. Leave the files in the normal spool
     // for a future sweep and keep older-vendor pushes working.
-    pushLog(`${nowIso()} vendor=gemini manifest replied 400 host=${ctx.host} skipped=${batch.length} check hub version`);
+    pushLog(`${nowIso()} vendor=${vr.vendor} manifest replied 400 host=${ctx.host} skipped=${batch.length} check hub version`);
     return { kind: 'skipped', fullSweepDue: false };
   }
   if (res.status !== 200) {
@@ -643,14 +643,18 @@ async function pushFile(
   let offset = reset ? 0 : hubOffset;
   // A sweep can win the race with Stop. A zero-byte final append still
   // carries the hook's project/parent and proves the mirrored prefix.
-  const sendEvidence = vr.vendor === 'gemini' && local.named && !!(opts.hook || opts.cwd);
+  const sendEvidence = layouts[vr.vendor].evidence && local.named && !!(opts.hook || opts.cwd);
   if (!reset && offset >= size && !(sendEvidence && offset === size)) {
     ctx.result.unchanged++;
     pushLog(`${nowIso()} unchanged host=${ctx.host} vendor=${vr.vendor} path=${local.rel} offset==size`);
     return;
   }
 
-  const cwd = (vr.vendor === 'gemini' ? undefined : peekCwd(local.abs)) ?? (local.named ? (opts.cwd || undefined) : undefined);
+  const layout = layouts[vr.vendor];
+  const id = layout.conversationId?.(local.rel);
+  const evidence = id && local.named ? layout.evidence?.read(local.abs, id, true) : undefined;
+  const cwd = (layout.cwdInTranscript ? peekCwd(local.abs) : undefined)
+    ?? (local.named ? (opts.cwd || evidence?.cwd) : undefined);
   const key = cwd ? deriveProjectKey(cwd).key : undefined;
   const from = offset;
   let recovered = false;
@@ -686,6 +690,7 @@ async function pushFile(
       const meta: AppendMeta = {
         ...(cwd ? { cwd } : {}),
         ...(cwd && key ? { key } : {}),
+        ...(evidence?.parent ? { parent: evidence.parent } : {}),
         ...(local.named && opts.hook ? { hook: opts.hook } : {}),
         ...(final ? { final: true } : {}),
         ...(reset && firstChunk ? { reset: true } : {}),

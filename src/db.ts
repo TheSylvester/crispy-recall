@@ -831,10 +831,16 @@ function ensureSchema(db: RecallDb): void {
         transcript_path TEXT PRIMARY KEY,
         last_mtime      INTEGER NOT NULL,
         last_size       INTEGER NOT NULL,
+        evidence_version TEXT,
         vendor          TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_watermark_vendor ON ingest_watermark(vendor);
     `);
+
+    // BEGIN IMMEDIATE above serializes upgrades of existing watermarks.
+    if (!db.all('PRAGMA table_info(ingest_watermark)').some(c => c.name === 'evidence_version')) {
+      db.exec('ALTER TABLE ingest_watermark ADD COLUMN evidence_version TEXT');
+    }
 
     // Marker LAST, inside the same transaction as the DDL: a fresh DB is
     // either fully new-generation (marker present) or absent — never a state

@@ -7,10 +7,9 @@ interface Turn {
   role: 'user' | 'assistant';
   text: string;
   timestamp?: string;
-  offset: number;
 }
 
-function parseTurn(line: string, offset: number): Turn | undefined {
+function parseTurn(line: string): Turn | undefined {
   let row;
   try { row = JSON.parse(line); } catch { return; }
   if (!Number.isSafeInteger(row?.step_index) || typeof row.content !== 'string') return;
@@ -31,7 +30,7 @@ function parseTurn(line: string, offset: number): Turn | undefined {
   if (!text) return;
   const timestamp = typeof row.created_at === 'string' && Number.isFinite(Date.parse(row.created_at))
     ? row.created_at : undefined;
-  return { step: row.step_index, role, text, timestamp, offset };
+  return { step: row.step_index, role, text, timestamp };
 }
 
 function readTurns(file: string): Turn[] {
@@ -40,7 +39,7 @@ function readTurns(file: string): Turn[] {
   for (let start = 0; start < bytes.length;) {
     const newline = bytes.indexOf(10, start);
     const end = newline < 0 ? bytes.length : newline;
-    const turn = parseTurn(bytes.toString('utf8', start, end), start);
+    const turn = parseTurn(bytes.toString('utf8', start, end));
     if (turn) turns.push(turn);
     start = end + 1;
   }
@@ -54,18 +53,4 @@ export function readGeminiEntries(file: string, sessionId: string): TranscriptEn
     uuid: createHash('sha256').update(JSON.stringify(['gemini', sessionId, step, role, text])).digest('hex'),
     message: { role, content: text },
   }));
-}
-
-export function readGeminiTurnContent(file: string, offset: number) {
-  try {
-    const turns = readTurns(file);
-    const i = turns.findIndex(t => t.offset === offset && t.role === 'user');
-    if (i < 0) return null;
-    const responses: string[] = [];
-    for (const t of turns.slice(i + 1)) {
-      if (t.role === 'user') break;
-      responses.push(t.text);
-    }
-    return { userPrompt: turns[i].text, assistantResponse: responses.join('\n\n') || null };
-  } catch { return null; }
 }

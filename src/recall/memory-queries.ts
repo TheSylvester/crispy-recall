@@ -11,8 +11,7 @@
  * @module core/recall/memory-queries
  */
 
-import { geminiConversationId, type TranscriptVendor } from './transcript-layout.js';
-import { readGeminiTurnContent } from '../adapters/gemini/transcript.js';
+import type { TranscriptVendor } from './transcript-layout.js';
 import { getDb } from '../db.js';
 import { parseDateBounds } from './date-bounds.js';
 import { dbPath } from '../paths.js';
@@ -121,7 +120,6 @@ export function readTurnContent(file: string, offset: number): TurnContent | nul
   // Normalize separators so the codex-path test works on Windows-native paths
   // (backslash) as well as POSIX. Mirrors src/url-path-resolver.ts.
   const p = file.replace(/\\/g, '/');
-  if (geminiConversationId(p)) return readGeminiTurnContent(file, offset);
   if (p.includes('/.codex/') || p.includes('/codex/')) {
     const result = readCodexTurnContent(file, offset);
     if (!result) return null;
