@@ -48,6 +48,8 @@ export interface StubHubOptions {
   manifestDelayMs?: number;
   /** Statuses to answer successive manifests with; 200 serves normally. */
   manifestStatuses?: number[];
+  rejectVendor?: string;
+  beforeManifest?: () => Promise<void>;
   /** Answer every manifest 200 with this raw (non-JSON) body. */
   manifestGarbage?: string;
   /** 413 any manifest carrying more than this many files. */
@@ -140,6 +142,11 @@ export async function startStubHub(opts: StubHubOptions = {}): Promise<StubHub> 
         vendor?: string; full?: boolean; files?: Array<{ path: string; size: number }>;
       };
       rec.json = body;
+      await opts.beforeManifest?.();
+      if (opts.rejectVendor && body.vendor === opts.rejectVendor) {
+        send(400, { error: 'unknown vendor' });
+        return;
+      }
       if (opts.manifestMaxFiles !== undefined && (body.files ?? []).length > opts.manifestMaxFiles) {
         send(413, { error: 'too many files' });
         return;

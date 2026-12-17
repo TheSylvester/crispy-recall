@@ -17,7 +17,7 @@ import { readSatelliteConfig } from "../installer/config.js";
 import { getDb } from "../db.js";
 import { binDir, dbPath, logsDir } from "../paths.js";
 import { geminiConversationId, type TranscriptVendor } from "../recall/transcript-layout.js";
-import { canonicalPath, codexRoot } from "../recall/transcript-roots.js";
+import { rootedTranscript, codexRoot, geminiRoot } from "../recall/transcript-roots.js";
 import { appendFileSync, mkdirSync, writeSync } from "fs";
 import { spawn } from "child_process";
 import { join } from "path";
@@ -75,7 +75,7 @@ export interface StopHookPayload {
 export function normalizeGeminiStop(data: Record<string, unknown>): StopHookPayload | null {
   const { conversationId, rootConversationId, transcriptPath, cwd } = data;
   if (typeof transcriptPath !== 'string' || typeof conversationId !== 'string' || !conversationId) return null;
-  const path = canonicalPath(transcriptPath);
+  const path = rootedTranscript({ vendor: 'gemini', root: geminiRoot() }, transcriptPath, conversationId);
   if (geminiConversationId(path) !== conversationId) return null;
   const project = typeof cwd === 'string' ? { cwd } : {};
   if (typeof rootConversationId === 'string' && rootConversationId && rootConversationId !== conversationId) {

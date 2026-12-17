@@ -8,8 +8,8 @@
 - Fixed Gemini Stop pushes through symlinked directories on macOS and Linux.
   Skipped named transcripts now appear in `push.log`.
 - Fixed Windows Stop commands for paths with spaces, apostrophes and
-  ampersands, including Codex in PowerShell. Reinstalling preserves working `node C:/…/stop-hook.js`
-  commands for Claude Code, Codex and Gemini.
+  ampersands, including Codex in PowerShell. Reinstalling preserves working
+  `node C:/…/stop-hook.js` commands for Claude Code, Codex and Gemini.
 - Gemini installation recognizes existing Stop hooks across groups, keeps
   longer timeouts and defaults to 30 seconds. Unchanged skills no longer
   trigger a warning. Invalid Gemini hooks no longer interrupt uninstall.
@@ -17,6 +17,9 @@
   `--vendor` includes older sessions. Gemini scans retry unavailable summaries
   and pick up late workspace and parent records. Direct parents take priority
   over the root conversation reported by Stop.
+- When another push holds the lock, Gemini Stop sends only its own transcript.
+  Linked `brain/` directories retain project and parent information. On older
+  hubs, doctor keeps Claude and Codex pending counts and recommends upgrading.
 
 ## 0.4.0 — 2026-09-11
 

@@ -17,7 +17,7 @@
  */
 
 import { realpathSync } from 'node:fs';
-import type { TranscriptRoot } from './transcript-layout.js';
+import { layouts, type TranscriptRoot } from './transcript-layout.js';
 export type { TranscriptRoot } from './transcript-layout.js';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -82,6 +82,21 @@ export function codexRoot(): string {
 
 export function canonicalPath(path: string): string {
   try { return realpathSync(path); } catch { return path; }
+}
+
+/** Keep the root-relative spelling used by the scan, even when an inner
+ * directory links to another drive. An id alone cannot authorize a different
+ * file: the reconstructed path must resolve to the file Stop actually named. */
+export function rootedTranscript({ root, vendor }: TranscriptRoot, file: string, id?: string): string {
+  const layout = layouts[vendor];
+  if (!layout.canonicalRoot) return resolve(file);
+  const canonical = canonicalPath(resolve(file));
+  const conversation = id ?? layout.conversationId?.(file) ?? layout.conversationId?.(canonical, 'linked');
+  if (conversation && !/[\\/]/.test(conversation) && conversation !== '.' && conversation !== '..') {
+    const path = join(root, layout.prefix, layout.pattern.replace('*', () => conversation));
+    if (canonicalPath(path) === canonical) return path;
+  }
+  return canonical;
 }
 
 export function geminiHome(): string {

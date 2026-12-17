@@ -136,6 +136,23 @@ describe('satellite doctor / status / uninstall', () => {
     expect(existsSync(join(recallHome, 'recall.db'))).toBe(false);
   });
 
+  it('retains pending bytes and refusals when the hub rejects Gemini', async () => {
+    hub.options.rejectVendor = 'gemini';
+    hub.options.refused = { count: 1, recent: ['collision'] };
+    seedTranscript(sandbox);
+    const gemini = join(sandbox, 'gemini');
+    setEnv('GEMINI_HOME', gemini);
+    const dir = join(gemini, 'antigravity-cli', 'brain', 'example', '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'transcript_full.jsonl'), '{}\n');
+    const { out } = await captured(() => runDoctor({ json: true }));
+    const report = JSON.parse(out);
+    expect(report.pendingBytes).toBeGreaterThan(0);
+    expect(report).toMatchObject({ pendingFiles: 1, refusedCollisions: 1, refusedRecent: ['collision'] });
+    expect(report.warnings).toContainEqual(expect.stringMatching(/gemini.*upgrade the hub/i));
+    expect(hub.by('/v1/push/append')).toHaveLength(0);
+  });
+
   it('lists a file that failed each of the last three runs', async () => {
     const rel = 'projects/-tmp-doc/broken.jsonl';
     const lines = [1, 2, 3].map((i) =>

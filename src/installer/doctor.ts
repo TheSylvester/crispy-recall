@@ -192,6 +192,7 @@ async function runSatelliteDoctor(sat: SatelliteConfig, opts: DoctorOptions): Pr
   const shallow = cwdIsShallow();
 
   const warnings = report.warnings.map((w) => `${w.check}: ${w.message}`);
+  if (pending.warning) warnings.push(pending.warning);
   if (cleanup === null) {
     warnings.push('cleanupPeriodDays is unset in settings.json — transcripts may be deleted before they reach the hub; run `recall install`');
   } else if (cleanup < 999) {

@@ -23,7 +23,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { parsePushArgv } from '../../src/cli/push-pending.js';
+import { realpathSync, symlinkSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -45,6 +46,7 @@ function childEnv(): NodeJS.ProcessEnv {
     RECALL_REMOTE_ROOT: join(sandbox, 'remote'),
     CLAUDE_CONFIG_DIR: claudeDir,
     CODEX_HOME: codexDir,
+    GEMINI_HOME: join(sandbox, 'gemini'),
     RECALL_LOG_LEVEL: 'error',
   };
 }
@@ -135,6 +137,29 @@ describe('satellite stop hook', () => {
     expect(argv[4]).toBe('--cwd');
     expect(argv[5]).toBe('/tmp/hookproj');
     expect(existsSync(join(recallHome, 'logs', 'stop-hook.log'))).toBe(false);
+    expect(existsSync(join(recallHome, 'recall.db'))).toBe(false);
+  });
+
+  it('forwards an agy child through a linked brain with the named lock policy', async () => {
+    makeSatellite();
+    stagePushRecorder();
+    const root = join(sandbox, 'gemini', 'antigravity-cli');
+    const store = join(sandbox, 'another-drive');
+    mkdirSync(root, { recursive: true });
+    mkdirSync(store);
+    symlinkSync(store, join(root, 'brain'), 'junction');
+    const rel = join('child', '.system_generated', 'logs');
+    mkdirSync(join(store, rel), { recursive: true });
+    const transcriptPath = join(store, rel, 'transcript_full.jsonl');
+    writeFileSync(transcriptPath, '{}\n');
+    await runHook({ conversationId: 'child', rootConversationId: 'root', transcriptPath, cwd: '/example', hookEventName: 'Stop' });
+    expect(await waitFor(() => existsSync(argvFile))).toBe(true);
+    const argv = JSON.parse(readFileSync(argvFile, 'utf8')) as string[];
+    expect(argv[1]).toBe(join(realpathSync(root), 'brain', rel, 'transcript_full.jsonl'));
+    expect(parsePushArgv(argv)).toEqual({
+      named: argv[1], hook: { payloadSessionId: 'root', isSubagent: true }, cwd: '/example',
+      lockWaitMs: 5000, proceedWithoutLock: true,
+    });
     expect(existsSync(join(recallHome, 'recall.db'))).toBe(false);
   });
 

@@ -31,7 +31,7 @@ export function parsePushArgv(argv: string[]): Parameters<typeof runPush>[0] {
       if (parsed && typeof parsed === 'object' && typeof parsed.isSubagent === 'boolean') hook = parsed;
     } catch { /* an unparseable hook blob is not worth failing a push over */ }
   }
-  const layout = named && transcriptVendors.map(v => layouts[v]).find(l => l.conversationId?.(named));
+  const layout = named && transcriptVendors.map(v => layouts[v]).find(l => l.conversationId?.(named, 'linked'));
   return {
     ...(named ? { named } : {}),
     // Only Stop knows an agy session's cwd and parent. A concurrent sweep

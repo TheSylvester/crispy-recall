@@ -44,7 +44,7 @@ import {
 import { join, relative, resolve } from 'node:path';
 import { glob } from 'glob';
 import { logsDir, runDir } from '../paths.js';
-import { canonicalPath, transcriptRoots } from '../recall/transcript-roots.js';
+import { rootedTranscript, transcriptRoots } from '../recall/transcript-roots.js';
 import { deriveProjectKey } from '../recall/project-key.js';
 import { readSatelliteConfig } from '../installer/config.js';
 import {
@@ -310,6 +310,7 @@ interface Ctx {
   deadline: number;
   result: PushResult;
   namedHandled?: boolean;
+  namedSkipReason?: string;
 }
 
 const nowIso = () => new Date().toISOString();
@@ -375,7 +376,10 @@ export async function runPush(opts: PushOptions = {}): Promise<PushResult> {
   }
   const stopHeartbeat = haveLock ? startLockHeartbeat() : () => {};
 
-  const full = opts.full ?? false;
+  // Stop has evidence that a concurrent sweep cannot supply. Without the
+  // lock it may send that one file, never a recent or full manifest sweep.
+  const namedOnly = !haveLock && !!opts.named;
+  const full = !namedOnly && !!opts.full;
   const ctx: Ctx = {
     hubUrl: sat.hubUrl,
     token: sat.token,
@@ -392,7 +396,7 @@ export async function runPush(opts: PushOptions = {}): Promise<PushResult> {
       let fullSweepDue = false;
       for (const vr of vendorRoots()) {
         if (!budgetLeft(ctx)) break;
-        const r = await pushVendor(ctx, vr, sweepFull, opts);
+        const r = await pushVendor(ctx, vr, sweepFull, opts, namedOnly);
         if (r.fullSweepDue) fullSweepDue = true;
         if (r.refused) refused = r.refused;
         if (r.transportFailed) {
@@ -402,7 +406,7 @@ export async function runPush(opts: PushOptions = {}): Promise<PushResult> {
           return result;
         }
       }
-      if (sweepFull || !fullSweepDue || opts.allowFullSweep === false) break;
+      if (namedOnly || sweepFull || !fullSweepDue || opts.allowFullSweep === false) break;
       sweepFull = true;
       ctx.deadline = Date.now() + (opts.budgetMs ?? FULL_RUN_BUDGET_MS);
     }
@@ -411,7 +415,7 @@ export async function runPush(opts: PushOptions = {}): Promise<PushResult> {
     result.incomplete = true;
     pushLog(`${nowIso()} push-failed host=${ctx.host} err=${(e as Error).message}`);
   } finally {
-    if (!ctx.namedHandled) logDropped(result.incomplete ? 'incomplete push' : 'file missing or outside transcript layout');
+    if (!ctx.namedHandled) logDropped(ctx.namedSkipReason ?? (result.incomplete ? 'incomplete push' : 'file missing or outside transcript layout'));
     stopHeartbeat();
     if (haveLock) releasePushLock();
     // D5: ONE line per run. The satellite has no hub log and no database, so
@@ -427,39 +431,40 @@ export async function runPush(opts: PushOptions = {}): Promise<PushResult> {
 
 interface VendorOutcome { fullSweepDue: boolean; transportFailed: boolean; refused?: RefusalReport }
 
-async function pushVendor(
-  ctx: Ctx, vr: VendorRoot, full: boolean, opts: PushOptions,
-): Promise<VendorOutcome> {
-  const out: VendorOutcome = { fullSweepDue: false, transportFailed: false };
-
-  // ---- enumerate ----
-  // Match the resolver's spelling before containment and deduplication.
-  // Only Gemini resolves symlinks in its root (e.g. /var → /private/var).
-  const named = opts.named && resolve(layouts[vr.vendor].canonicalRoot ? canonicalPath(opts.named) : opts.named);
-  let swept: string[] = [];
-  try {
-    swept = await glob(vendorPattern(vr), { nodir: true });
-  } catch { ctx.result.incomplete = true; /* an absent root normally globs to nothing */ }
-
+async function enumerateFiles(vr: VendorRoot, opts: { full?: boolean; named?: string; namedOnly?: boolean }) {
   const cutoff = Date.now() - RECENT_WINDOW_MS;
   const seen = new Set<string>();
-  const files: Array<{ abs: string; rel: string; size: number; mtime: number; named: boolean }> = [];
+  const files: ManifestFile[] = [];
   const consider = (abs: string, isNamed: boolean) => {
-    if (layouts[vr.vendor].strictRelPath && !validateRelPath(vr.vendor, relFor(vr.root, abs)).ok) return;
+    const rel = relFor(vr.root, abs);
+    if (layouts[vr.vendor].strictRelPath && !validateRelPath(vr.vendor, rel).ok) return;
     const key = resolve(abs);
     if (seen.has(key)) return;
     let st;
     try { st = statSync(abs); } catch { return; }
-    if (!isNamed && !full && st.mtimeMs < cutoff) return;
+    if (!isNamed && !opts.full && st.mtimeMs < cutoff) return;
     seen.add(key);
-    files.push({ abs, rel: relFor(vr.root, abs), size: st.size, mtime: Math.floor(st.mtimeMs), named: isNamed });
+    files.push({ abs, rel, size: st.size, mtime: Math.floor(st.mtimeMs), named: isNamed });
   };
-  // The --named file goes first, through the same rel derivation.
+  const named = opts.named && rootedTranscript(vr, opts.named);
   if (named && underRoot(vr.root, named)) consider(named, true);
-  for (const f of swept) consider(f, false);
+  if (!opts.namedOnly) {
+    try {
+      for (const file of await glob(vendorPattern(vr), { nodir: true })) consider(file, false);
+    } catch { return { files, incomplete: true }; }
+  }
+  return { files, incomplete: false };
+}
 
+async function pushVendor(
+  ctx: Ctx, vr: VendorRoot, full: boolean, opts: PushOptions, namedOnly: boolean,
+): Promise<VendorOutcome> {
+  const out: VendorOutcome = { fullSweepDue: false, transportFailed: false };
+
+  const { files, incomplete } = await enumerateFiles(vr, { full, named: opts.named, namedOnly });
+  if (incomplete) ctx.result.incomplete = true;
   // Older hubs need no Gemini capability when we have nothing to offer.
-  if (layouts[vr.vendor].optionalOnOldHub && !files.length) return out;
+  if (!files.length && (namedOnly || layouts[vr.vendor].optionalOnOldHub)) return out;
 
   // ---- manifest batches ----
   // An empty vendor still sends ONE empty manifest: that is how a satellite
@@ -539,6 +544,23 @@ function readRefusal(body: Partial<ManifestResponse>): RefusalReport | undefined
   return { count, recent };
 }
 
+function requestManifest(
+  sat: { hubUrl: string; token: string | null }, vendor: HubVendor,
+  batch: ManifestFile[], full: boolean, timeoutMs?: number,
+) {
+  return hubRequest(sat.hubUrl, {
+    method: 'POST', path: '/v1/push/manifest', token: sat.token, timeoutMs,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      vendor, full, files: batch.map(f => manifestEntry(f.abs, f.rel, f.size, f.mtime)),
+    }),
+  });
+}
+
+function hubRejectedVendor(vendor: HubVendor, status: number): boolean {
+  return status === 400 && !!layouts[vendor].optionalOnOldHub;
+}
+
 /**
  * Send ONE manifest batch and push whatever it asks for.
  *
@@ -554,18 +576,7 @@ async function sendManifestBatch(
   if (!budgetLeft(ctx)) return { kind: 'skipped', fullSweepDue: false };
   let res;
   try {
-    res = await hubRequest(ctx.hubUrl, {
-      method: 'POST',
-      path: '/v1/push/manifest',
-      token: ctx.token,
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        vendor: vr.vendor,
-        full,
-        files: batch.map((f) => manifestEntry(f.abs, f.rel, f.size, f.mtime)),
-      }),
-      timeoutMs: reqTimeout(ctx),
-    });
+    res = await requestManifest(ctx, vr.vendor, batch, full, reqTimeout(ctx));
   } catch (e) {
     const reason = (e as HubTransportError).reason ?? (e as Error).message;
     ctx.result.failed += batch.length;
@@ -588,10 +599,11 @@ async function sendManifestBatch(
     return { kind: 'skipped', fullSweepDue: false };
   }
 
-  if (layouts[vr.vendor].optionalOnOldHub && res.status === 400) {
+  if (hubRejectedVendor(vr.vendor, res.status)) {
     // Wire v1 predates this vendor. Leave the files in the normal spool
     // for a future sweep and keep older-vendor pushes working.
-    pushLog(`${nowIso()} vendor=${vr.vendor} manifest replied 400 host=${ctx.host} skipped=${batch.length} check hub version`);
+    if (batch.some(f => f.named)) ctx.namedSkipReason = `hub rejected vendor ${vr.vendor}`;
+    pushLog(`${nowIso()} vendor=${vr.vendor} manifest replied 400 host=${ctx.host} skipped=${batch.length} upgrade the hub`);
     return { kind: 'skipped', fullSweepDue: false };
   }
   if (res.status !== 200) {
@@ -808,6 +820,7 @@ export interface PendingBytes {
    * asked, so "no refusals" would be a claim we cannot make.
    */
   refused: RefusalReport | null;
+  warning?: string;
   /** Set when the hub could not be asked. */
   error?: string;
 }
@@ -822,51 +835,37 @@ const NO_REFUSALS: RefusalReport = { count: 0, recent: [] };
 export async function computePendingBytes(): Promise<PendingBytes> {
   const sat = readSatelliteConfig();
   if (!sat) return { bytes: null, files: 0, refused: null, error: 'not a satellite' };
-  const cutoff = Date.now() - RECENT_WINDOW_MS;
   let bytes = 0;
   let files = 0;
   let refused: RefusalReport | undefined;
+  let warning: string | undefined;
+  const unknown = (error: string) => ({ bytes: null, files: 0, refused: null, error });
   for (const vr of vendorRoots()) {
-    let swept: string[] = [];
-    try { swept = await glob(vendorPattern(vr), { nodir: true }); } catch { continue; }
-    // The SAME entry builder the real push uses (head included): the probe
-    // must not describe a file differently from the run it predicts.
-    const batch: WireManifestFile[] = [];
-    const sizes = new Map<string, number>();
-    for (const abs of swept) {
-      let st;
-      try { st = statSync(abs); } catch { continue; }
-      if (st.mtimeMs < cutoff) continue;
-      const rel = relFor(vr.root, abs);
-      sizes.set(rel, st.size);
-      batch.push(manifestEntry(abs, rel, st.size, Math.floor(st.mtimeMs)));
-      if (batch.length >= MAX_MANIFEST_FILES) break;
-    }
-    if (batch.length === 0) continue;
-    let res;
-    try {
-      res = await hubRequest(sat.hubUrl, {
-        method: 'POST',
-        path: '/v1/push/manifest',
-        token: sat.token,
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ vendor: vr.vendor, full: false, files: batch }),
-      });
-    } catch (e) {
-      return { bytes: null, files: 0, refused: null, error: (e as Error).message };
-    }
-    if (res.status !== 200) return { bytes: null, files: 0, refused: null, error: `manifest replied ${res.status}` };
-    const body = parseJson<ManifestResponse>(res);
-    if (!body || !Array.isArray(body.files)) return { bytes: null, files: 0, refused: null, error: 'manifest body unparseable' };
-    if (refused === undefined) refused = readRefusal(body) ?? NO_REFUSALS;
-    for (const entry of body.files) {
-      const size = sizes.get(entry.path);
-      if (size === undefined) continue;
-      const delta = entry.reset ? size : size - entry.offset;
-      if (delta > 0) { bytes += delta; files++; }
+    const recent = await enumerateFiles(vr, {});
+    if (recent.incomplete) return unknown(`could not enumerate ${vr.vendor} transcripts`);
+    if (!recent.files.length) continue;
+    for (const batch of planManifestBatches(recent.files, vr.vendor, false)) {
+      let res;
+      try { res = await requestManifest(sat, vr.vendor, batch, false); }
+      catch (e) { return unknown((e as Error).message); }
+      if (hubRejectedVendor(vr.vendor, res.status)) {
+        warning = `hub rejected vendor ${vr.vendor} — upgrade the hub. Pending bytes exclude that vendor.`;
+        break;
+      }
+      if (res.status !== 200) return unknown(`manifest replied ${res.status}`);
+      const body = parseJson<ManifestResponse>(res);
+      if (!body || !Array.isArray(body.files)) return unknown('manifest body unparseable');
+      refused ??= readRefusal(body) ?? NO_REFUSALS;
+      const sizes = new Map(batch.map(f => [f.rel, f.size]));
+      for (const entry of body.files) {
+        const size = sizes.get(entry.path);
+        if (size === undefined) continue;
+        const delta = entry.reset ? size : size - entry.offset;
+        if (delta > 0) { bytes += delta; files++; }
+      }
     }
   }
-  return { bytes, files, refused: refused ?? NO_REFUSALS };
+  return { bytes, files, refused: refused ?? NO_REFUSALS, ...(warning ? { warning } : {}) };
 }
 
 // ---------------------------------------------------------------------------

@@ -379,3 +379,30 @@ it('Gemini Stop supplies missing provenance even when a sweep already pushed eve
   expect(rowsFor(sid)).toHaveLength(1);
   expect(existsSync(join(hubSb.remote, HOST, 'gemini', 'brain', sid, '.system_generated', 'logs', 'transcript.jsonl'))).toBe(false);
 }, 30_000);
+
+it('pushes a canonical named file outside the root through its linked brain with direct parent evidence', async () => {
+  const sid = randomUUID();
+  const home = join(satTmp, 'linked-gemini');
+  const root = join(home, 'antigravity-cli');
+  const store = join(satTmp, 'drive', 'conversations');
+  setEnv('GEMINI_HOME', home);
+  mkdirSync(root, { recursive: true });
+  const dir = join(store, sid, '.system_generated', 'logs');
+  mkdirSync(dir, { recursive: true });
+  symlinkSync(store, join(root, 'brain'), 'junction');
+  const named = join(dir, 'transcript_full.jsonl');
+  writeFileSync(named, JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', step_index: 1, content: 'answer' }));
+  const summaries = new Database(join(root, 'conversation_summaries.db'));
+  try {
+    summaries.exec('CREATE TABLE conversation_summaries(conversation_id, workspace_uris, parent_conversation_id)');
+    summaries.prepare('INSERT INTO conversation_summaries VALUES (?, NULL, ?)').run(sid, 'direct');
+  } finally { summaries.close(); }
+  const result = await runPush({ named, cwd: '/example', hook: { isSubagent: true, payloadSessionId: 'root' }, allowFullSweep: false });
+  expect(result.failed).toBe(0);
+  expect(await waitRows(sid, 1)).toBe(true);
+  expect(dbRows(hubSb.dbFile, 'SELECT project_id, retrieval_class FROM messages WHERE session_id=?', [sid]))
+    .toEqual([{ project_id: '/example', retrieval_class: 'agent' }]);
+  const canRead = !!process.getBuiltinModule?.('node:sqlite');
+  expect(dbRows(hubSb.dbFile, 'SELECT parent_session_id FROM session_provenance WHERE session_id=?', [sid]))
+    .toEqual([{ parent_session_id: canRead ? 'direct' : 'root' }]);
+}, 30_000);

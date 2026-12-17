@@ -17,7 +17,7 @@ interface Layout {
   pattern: string;
   cwdInTranscript: boolean;
   canonicalRoot?: boolean;
-  conversationId?: (path: string) => string | undefined;
+  conversationId?: (path: string, mode?: 'linked') => string | undefined;
   strictRelPath?: (rel: string) => boolean;
   evidence?: {
     read(file: string, id: string, query: EvidenceQuery): TranscriptEvidence;
@@ -56,11 +56,13 @@ export function vendorPattern({ root, vendor }: TranscriptRoot): string {
 
 const geminiSuffix = layouts.gemini.pattern.slice(1);
 
-export function geminiConversationId(file: string): string | undefined {
+// A link target may have lost the brain/ segment. Accept that spelling
+// only as an id hint, never for validating a wire path or classifying a row.
+export function geminiConversationId(file: string, mode?: 'linked'): string | undefined {
   const path = file.replace(/\\/g, '/');
   if (!path.endsWith(geminiSuffix)) return;
   const parts = path.slice(0, -geminiSuffix.length).split('/');
-  if (parts.at(-2) === layouts.gemini.prefix) return parts.at(-1);
+  if (mode === 'linked' || parts.at(-2) === layouts.gemini.prefix) return parts.at(-1);
 }
 
 export function sessionIdFromPath(file: string, vendor: TranscriptVendor): string {

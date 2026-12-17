@@ -43,10 +43,11 @@ Recall reads the first workspace and parent from the local conversation summarie
 database. Use `--all` if there is no recorded workspace.
 
 Upgrade the hub first. Satellites send the full raw log, including fields excluded
-from search. Gemini Stop supplies the project and parent. A sweep without that
-information leaves the project empty and the session searchable until a later
-Stop identifies it as a child. Older hubs skip Gemini and continue receiving
-Claude Code and Codex logs.
+from search. Gemini Stop supplies the project and root conversation. Where
+Node provides built-in SQLite, the satellite also checks the local summaries
+for a direct parent. A sweep without this information leaves the project empty
+and the session searchable until a later Stop identifies it as a child.
+Older hubs skip Gemini and continue receiving Claude Code and Codex logs.
 
 ### More than one machine (experimental)
 

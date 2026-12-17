@@ -26,7 +26,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { _setTestRoot } from '../../src/paths.js';
@@ -99,6 +99,14 @@ function codexTranscript(cwd: string): { abs: string; rel: string } {
   const abs = join(dir, name);
   writeFileSync(abs, `${JSON.stringify({ type: 'session_meta', payload: { id, cwd } })}\n`);
   return { abs, rel: `sessions/2026/09/04/${name}` };
+}
+
+function geminiTranscript(id: string) {
+  const rel = `brain/${id}/.system_generated/logs/transcript_full.jsonl`;
+  const abs = join(sandbox, 'gemini', 'antigravity-cli', rel);
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, '{}\n');
+  return { abs, rel };
 }
 
 function metaOf(r: RecordedRequest): AppendMeta {
@@ -590,17 +598,68 @@ describe('push-pending', () => {
   });
 });
 
-it('a pre-Gemini hub rejects the new vendor without breaking Claude or Codex pushes', async () => {
-  const old = await startStubHub({ manifestStatuses: [200, 200, 400] });
-  try {
-    makeSatellite(old.url, old.token);
-    claudeTranscript('old', '/example');
-    codexTranscript('/example');
-    const dir = join(sandbox, 'gemini', 'antigravity-cli', 'brain', 'test', '.system_generated', 'logs');
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'transcript_full.jsonl'), '{}\n');
-    expect((await runPushBundle()).code).toBe(0);
-    expect(old.by('/v1/push/append').map(r => r.query.get('vendor'))).toEqual(['claude', 'codex']);
-    expect(pushLog()).toContain('vendor=gemini manifest replied 400');
-  } finally { await old.close(); }
+it('skips only Gemini on an old hub and reports why the named file was skipped', async () => {
+  hub.options.rejectVendor = 'gemini';
+  claudeTranscript('old', '/example');
+  codexTranscript('/example');
+  const named = geminiTranscript('test');
+  await runPushBundle(['--named', named.abs]);
+  expect(appends().map(r => r.query.get('vendor'))).toEqual(['claude', 'codex']);
+  expect(pushLog()).toContain('vendor=gemini manifest replied 400');
+  expect(pushLog()).toContain('reason=hub rejected vendor gemini');
+  expect(pushLog()).not.toContain('file missing');
 });
+
+it('resends Stop evidence with a zero-byte final append after a concurrent 409', async () => {
+  const named = geminiTranscript('race');
+  const body = readFileSync(named.abs);
+  const hook = { isSubagent: true, payloadSessionId: 'root' };
+  hub.server.on('request', (req, res) => {
+    if (req.url?.includes('/v1/push/manifest')) {
+      res.on('finish', () => {
+        const last = hub.by('/v1/push/manifest').at(-1)?.json as { vendor: string };
+        if (last.vendor === 'gemini') hub.seed('gemini', named.rel, body);
+      });
+    }
+  });
+  await runPushBundle(['--named', named.abs, '--hook', JSON.stringify(hook), '--cwd', '/project']);
+  expect(appends().map(r => r.status)).toEqual([409, 200]);
+  const retry = appends()[1]!;
+  expect(retry.bytes).toHaveLength(0);
+  expect(retry.query.get('offset')).toBe(String(body.length));
+  expect(metaOf(retry)).toMatchObject({ final: true, hook, cwd: '/project', prefix: expect.any(String) });
+  expect(hub.files.get('gemini/' + named.rel)).toEqual(body);
+});
+
+it('a Stop beside a locked pusher sends only its file even when a full sweep is due', async () => {
+  claudeTranscript('busy', '/example');
+  codexTranscript('/example');
+  geminiTranscript('other');
+  const named = geminiTranscript('child');
+  let unblock!: () => void;
+  const barrier = new Promise<void>(resolve => { unblock = resolve; });
+  let signal!: () => void;
+  const started = new Promise<void>(resolve => { signal = resolve; });
+  hub.options.beforeManifest = async () => {
+    hub.options.beforeManifest = undefined;
+    signal();
+    await barrier;
+  };
+  const holder = runPushBundle(['--full']);
+  try {
+    await Promise.race([started, holder.then(() => { throw new Error('pusher exited before manifest'); })]);
+    const lock = join(recallHome, 'run', 'push.lock');
+    const pid = readFileSync(lock, 'utf8');
+    hub.options.fullSweepDue = true;
+    await runPushBundle(['--named', named.abs, '--cwd', '/project']);
+    expect(readFileSync(lock, 'utf8')).toBe(pid);
+    const requests = hub.by('/v1/push/manifest').slice(1);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.json).toMatchObject({ vendor: 'gemini', full: false, files: [{ path: named.rel }] });
+    expect(appends().map(r => r.query.get('path'))).toEqual([named.rel]);
+    expect(metaOf(appends()[0]!)).toMatchObject({ cwd: '/project' });
+  } finally {
+    unblock();
+    await holder;
+  }
+}, 20000);
