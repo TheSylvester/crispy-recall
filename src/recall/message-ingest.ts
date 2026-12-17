@@ -122,12 +122,14 @@ export function loadTranscriptEntries(
   vendor: TranscriptVendor,
   canonicalSessionId: string,
 ): TranscriptEntry[] {
-  if (vendor === 'claude') {
-    const raw = parseJsonlFile(transcriptPath);
-    return adaptClaudeEntries(raw as unknown as Record<string, unknown>[]);
+  switch (vendor) {
+    case 'claude': {
+      const raw = parseJsonlFile(transcriptPath);
+      return adaptClaudeEntries(raw as unknown as Record<string, unknown>[]);
+    }
+    case 'codex': return adaptCodexJsonlRecords(parseCodexJsonlFile(transcriptPath), canonicalSessionId);
+    case 'gemini': return readGeminiEntries(transcriptPath, canonicalSessionId);
   }
-  if (vendor === 'gemini') return readGeminiEntries(transcriptPath, canonicalSessionId);
-  return adaptCodexJsonlRecords(parseCodexJsonlFile(transcriptPath), canonicalSessionId);
 }
 
 /**
@@ -276,7 +278,9 @@ export async function ingestSessionMessages(
   //    transcript's own entries (both Claude and Codex adapters carry it).
   //    Without this fallback every backfilled session lands with a NULL
   //    project_id and is invisible to project-scoped (default) recall search.
-  const rawProjectId = options?.projectId ?? summary?.cwd ?? entriesCwd(rawEntries) ?? (vendor === 'gemini' ? sidecar?.cwd : undefined);
+  const rawProjectId = options?.projectId ?? (vendor === 'gemini'
+    ? summary?.cwd ?? sidecar?.cwd
+    : entriesCwd(rawEntries));
   const projectId = rawProjectId ? normalizePath(rawProjectId) : null;
 
   //    project_key (spec §4.2): repo identity beside the cwd string. An

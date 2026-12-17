@@ -1,7 +1,7 @@
 /**
  * The transcript roots, resolved in ONE place (spec §2.1 hub guard).
  *
- * `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are honoured everywhere — a scan, the
+ * `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `GEMINI_HOME` are honoured everywhere — a scan, the
  * Stop hook, the installer, the satellite pusher — EXCEPT on a hub whose
  * override points into a DrvFs tree (`/mnt/<x>/…`). That case is the live
  * 2026-09-05 defect: a Codex Desktop agent ran inside WSL with
@@ -54,7 +54,9 @@ function resolveRoot(envVar: 'CLAUDE_CONFIG_DIR' | 'CODEX_HOME' | 'GEMINI_HOME',
   const raw = process.env[envVar];
   const override = raw && envVar === 'GEMINI_HOME' ? canonicalPath(raw) : raw;
   if (!override || override.length === 0) return fallback;
-  const hosts = guardedHosts(override);
+  // Crispy can link just antigravity-cli while the config home is local.
+  const tree = envVar === 'GEMINI_HOME' ? canonicalPath(join(override, 'antigravity-cli')) : override;
+  const hosts = guardedHosts(tree);
   if (hosts.length === 0) return override;
   if (!warned.has(envVar)) {
     warned.add(envVar);

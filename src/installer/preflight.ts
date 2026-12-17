@@ -3,11 +3,11 @@
  *
  * Returns a JSON-serializable PreflightReport. Pure inspection plus the
  * install-lock primitives (acquire/release live here so install and doctor
- * share one definition). No mutation of Claude/Codex territory and no GPU
+ * share one definition). No mutation of agent files and no GPU
  * staging — those are install-phase side effects (install.ts / gpu.ts).
  *
- * Also the canonical source for harness path resolution (claude/codex dirs),
- * honoring CLAUDE_CONFIG_DIR / CODEX_HOME so tests can redirect them.
+ * Also the canonical source for harness path resolution,
+ * honoring CLAUDE_CONFIG_DIR / CODEX_HOME / GEMINI_HOME so tests can redirect them.
  *
  * @module installer/preflight
  */

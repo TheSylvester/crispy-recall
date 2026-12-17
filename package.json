@@ -1,7 +1,7 @@
 {
   "name": "crispy-recall",
   "version": "0.4.0",
-  "description": "Local session transcript memory for Claude Code and Codex — search past sessions with FTS5 + semantic vectors.",
+  "description": "Local session transcript memory for Claude Code, Codex and Gemini (Antigravity CLI) — search past sessions with FTS5 + semantic vectors.",
   "license": "MIT",
   "author": "Sylvester Wong",
   "homepage": "https://github.com/TheSylvester/crispy-recall#readme",
@@ -12,6 +12,8 @@
   "keywords": [
     "claude-code",
     "codex",
+    "gemini",
+    "antigravity-cli",
     "transcript",
     "memory",
     "recall",

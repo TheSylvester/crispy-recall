@@ -21,7 +21,7 @@ import { dirname, join } from 'node:path';
 import { _setTestRoot } from '../../src/paths.js';
 import { hubHostsPath } from '../../src/hub/runtime.js';
 import {
-  _resetRootWarnings, claudeRoot, codexRoot, defaultClaudeRoot, defaultCodexRoot, transcriptRoots,
+  _resetRootWarnings, claudeRoot, codexRoot, defaultClaudeRoot, defaultCodexRoot, defaultGeminiRoot, geminiRoot, transcriptRoots,
 } from '../../src/recall/transcript-roots.js';
 
 const linux = process.platform === 'linux';
@@ -98,6 +98,8 @@ describe.skipIf(!linux)('transcript roots — hub guard', () => {
     registerHost('silverera2');
     setEnv('CODEX_HOME', DRVFS_CODEX);
     setEnv('CLAUDE_CONFIG_DIR', DRVFS_CLAUDE);
+    setEnv('GEMINI_HOME', '/mnt/c/Users/test/.gemini');
+    expect(geminiRoot()).toBe(defaultGeminiRoot());
     expect(codexRoot()).toBe(defaultCodexRoot());
     expect(claudeRoot()).toBe(defaultClaudeRoot());
   });

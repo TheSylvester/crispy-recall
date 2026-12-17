@@ -7,7 +7,7 @@
  *   - listAllSessions  (catchup enumeration; Phase 5 fills this in)
  *
  * Day 4 implementation: listAllSessions now globs the on-disk transcript roots
- * (CLAUDE_CONFIG_DIR / CODEX_HOME overrides honored) and tags each descriptor
+ * (including home overrides and satellite mirrors) and tags each descriptor
  * with its vendor so the lifted catchup orchestrator can drive the 4-arg
  * ingestSessionMessages signature.
  *

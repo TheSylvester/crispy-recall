@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Added Gemini (Antigravity CLI) transcript search, session reads, backfill,
+  Stop hook, skill installation and hub sync. Use `--vendor gemini` with
+  search, list or backfill. Upgrade the hub before pushing Gemini history.
+
 ## 0.4.0 — 2026-09-11
 
 Satellite mode: one hub keeps the database and the model, and any number of

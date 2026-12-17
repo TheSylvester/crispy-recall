@@ -1,5 +1,5 @@
 /**
- * recall — Unified CLI — session transcript memory.
+ * recall — session transcript memory for Claude Code, Codex and Gemini (Antigravity CLI).
  *
  * Argument inference:
  *   recall "query"                  → search mode
@@ -259,6 +259,7 @@ USAGE
   recall uninstall [--purge]         Remove hooks, skill and the hub token
 
 FLAGS
+  --vendor V       Filter search and list by claude, codex or gemini (Antigravity CLI)
   --limit N        Max results for search/list modes
   --offset N       Continue reading from this message sequence number
   --since DATE     Only sessions after this date (ISO-8601)
@@ -290,7 +291,7 @@ function printHelp() {
   const sat = satellite();
   if (sat) { printSatelliteHelp(sat); return; }
   console.log(`
-recall — Unified CLI — session transcript memory.
+recall — session transcript memory for Claude Code, Codex and Gemini (Antigravity CLI).
 
 USAGE
   recall "query"                     Search sessions by text
@@ -337,6 +338,7 @@ ARGUMENTS
   searches. Use \`recall read\` / \`recall search\` to force either mode.
 
 FLAGS
+  --vendor V       Filter search and list by claude, codex or gemini (Antigravity CLI)
   --limit N        Max results for search/list modes (search: 200, list: 50)
   --offset N       Continue reading from this message sequence number
   --since DATE     Only sessions after this date (list and search modes, ISO-8601)
@@ -372,8 +374,8 @@ INSTALL FLAGS (with 'recall install')
                    (wins over --statusline)
 
 BACKFILL FLAGS (with 'recall backfill')
+  --vendor V       Index one vendor (claude, codex or gemini)
   --auto-embed     Skip the interactive prompt for large embedding gaps
-  --vendor V       Restrict to one vendor: claude | codex | gemini (search, list, backfill)
   --detach         Spawn a detached child and return immediately
   --purge-meta     Delete already-indexed machine boilerplate rows, recomputed
                    from the source transcripts with the ingest meta filter.
@@ -574,7 +576,7 @@ function runList() {
   const effectiveLimit = limit > 0 ? limit : 50;
   const scope = projectScope();
   const sessions = listSessions(
-    getDbPath(), effectiveLimit, since, undefined, scope.projectId, until, scope.projectKey, parseVendors()?.[0],
+    getDbPath(), effectiveLimit, since, undefined, scope.projectId, until, scope.projectKey, vendorFlag(),
   );
 
   if (raw) {
@@ -811,7 +813,7 @@ async function runSearch(query: string) {
   const { createdFrom, createdTo } = parseDateBounds(since, until);
   const r = await dualPathSearch(query, {
     limit: ceiling,
-    vendor: parseVendors()?.[0],
+    vendor: vendorFlag(),
     createdFrom,
     createdTo,
     ...(scope.projectId ? { projectId: scope.projectId } : {}),
@@ -1161,10 +1163,10 @@ function gitErrLine(err: unknown): string {
 // Mode: backfill (T3)
 // ---------------------------------------------------------------------------
 
-function parseVendors(): TranscriptVendor[] | undefined {
+function vendorFlag(): TranscriptVendor | undefined {
   const v = flagValue('--vendor');
   if (!v) return undefined;
-  if (isTranscriptVendor(v)) return [v];
+  if (isTranscriptVendor(v)) return v;
   console.error(`Invalid --vendor "${v}" (expected "claude", "codex" or "gemini")`);
   exit(1);
 }
@@ -1207,8 +1209,8 @@ async function runBackfill() {
     const logPath = join(logsDir(), 'backfill.log');
     const logFd = openSync(logPath, 'a');
     const args = [process.argv[1]!, 'backfill', '--auto-embed'];
-    const vendors = parseVendors();
-    if (vendors) { args.push('--vendor', vendors[0]!); }
+    const vendor = vendorFlag();
+    if (vendor) args.push('--vendor', vendor);
     // No pre-spawn close: this process holds a LIVE connection whose shared
     // DMS lock denies the child the exclusive lock a wal-index reset needs
     // (db.ts closeDbBeforeChildSpawn), and it exits immediately afterwards.
@@ -1226,7 +1228,8 @@ async function runBackfill() {
   }
 
   const autoEmbed = hasFlag('--auto-embed');
-  const vendors = parseVendors();
+  const vendor = vendorFlag();
+  const vendors = vendor ? [vendor] : undefined;
 
   await startRecallCatchup({ autoEmbed, ...(vendors ? { vendors } : {}) });
 

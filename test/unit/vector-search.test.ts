@@ -153,14 +153,14 @@ describe('dualPathSearch', () => {
     expect(semanticAvailable).toBe(true); // embed succeeded, just no matches
   });
 
-  it('passes projectId and sessionId to both paths', async () => {
+  it('passes vendor, projectId and sessionId to both paths', async () => {
     const queryVec = new Float32Array(768);
     queryVec[0] = 1.0;
     mockEmbed.mockResolvedValueOnce(queryVec);
     mockSearchFts.mockReturnValueOnce([]);
     mockSearchSemantic.mockReturnValueOnce([]);
 
-    await dualPathSearch('test', { projectId: 'proj1', sessionId: 'sess1', createdFrom: 1000, createdTo: 2000 });
+    await dualPathSearch('test', { vendor: 'gemini', projectId: 'proj1', sessionId: 'sess1', createdFrom: 1000, createdTo: 2000 });
 
     expect(mockSearchFts).toHaveBeenCalledWith(
       'test',
@@ -173,12 +173,13 @@ describe('dualPathSearch', () => {
       undefined,
       1000,
       2000,
+      'gemini',
     );
     expect(mockSearchSemantic).toHaveBeenCalledWith(
       expect.any(Int8Array),
       expect.any(Number),
       expect.any(Number),
-      expect.objectContaining({ projectId: 'proj1', sessionId: 'sess1', createdFrom: 1000, createdTo: 2000 }),
+      expect.objectContaining({ vendor: 'gemini', projectId: 'proj1', sessionId: 'sess1', createdFrom: 1000, createdTo: 2000 }),
     );
   });
 });

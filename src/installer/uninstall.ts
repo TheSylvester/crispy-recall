@@ -1,8 +1,8 @@
 /**
  * uninstall — cleanly reverse the install.
  *
- * Removes the recall skill, the Stop + SubagentStop hook entries (Claude and
- * Codex), and the CLAUDE.md / AGENTS.md nudge. Leaves ~/.recall/ (DB +
+ * Removes the recall skill, the managed Stop and SubagentStop hooks,
+ * and the CLAUDE.md / AGENTS.md nudge. Leaves ~/.recall/ (DB +
  * config.json) intact unless `--purge` is passed.
  *
  * @module installer/uninstall

@@ -113,3 +113,13 @@ it('the bundled Stop hook acknowledges a child, records its root and ignores tru
   expect(db().get('SELECT * FROM messages')).toMatchObject({ project_id: '/example', session_id: 'demo', retrieval_class: 'agent' });
   expect(db().get('SELECT * FROM session_provenance')).toMatchObject({ vendor: 'gemini', parent_session_id: 'parent' });
 });
+
+it('does not block indexing when agy holds an exclusive summaries lock', async () => {
+  const summaries = new Database(join(geminiRoot(), 'conversation_summaries.db'));
+  try {
+    summaries.exec('CREATE TABLE conversation_summaries(conversation_id, workspace_uris, parent_conversation_id)');
+    summaries.exec('BEGIN EXCLUSIVE');
+    expect(await scan()).toMatchObject({ failed: 0, ingested: 1 });
+    expect(db().get('SELECT project_id FROM messages').project_id).toBeNull();
+  } finally { summaries.close(); }
+});

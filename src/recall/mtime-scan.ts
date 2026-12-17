@@ -13,7 +13,7 @@
  * with `Math.floor(stat.mtimeMs)` — the same `Math.floor` pattern Day 2's
  * jsonl-reader.ts already uses for its etag cache.
  *
- * Honors `CLAUDE_CONFIG_DIR` and `CODEX_HOME` env overrides so that users
+ * Honors `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `GEMINI_HOME` env overrides so that users
  * who relocate their transcript roots still get scanned.
  *
  * @module recall/mtime-scan
@@ -46,8 +46,7 @@ export interface ScanResult {
   failed: number;
 }
 
-/** A scan root: the VENDOR directory (`<remoteRoot()>/<host>/claude` or
- *  `.../codex`) and the vendor its files belong to (spec §2.5). */
+/** A home or mirror vendor directory and its layout. */
 export type ScanRoot = TranscriptRoot;
 
 export interface MtimeScanOptions {

@@ -4,7 +4,7 @@
  * Phase order (see day-5 spec §2): pre-flight → upfront manifest (consent
  * collected ONCE) → resolve paths → scaffold ~/.recall + stage bundles →
  * download CPU runtime (or verify --offline staging) → MANDATORY GPU phase →
- * init DB → Claude/Codex filesystem edits (LAST, so a partial install never
+ * init DB → agent filesystem edits (LAST, so a partial install never
  * leaves hooks pointing at missing scripts) → detached backfill → final report.
  *
  * Delegates: GPU → gpu.ts, the opt-out checklist → manifest.ts, hook merge →
@@ -691,7 +691,7 @@ export async function runInstall(opts: InstallOptions = {}): Promise<InstallResu
       if (isBindingLoadError(e)) {
         remediation = `The native SQLite binding failed to load (${emsg}). Run \`recall install\` (or \`recall doctor\`).`;
       } else if (/database is locked|SQLITE_BUSY|busy_timeout/i.test(emsg)) {
-        remediation = `A live session is holding the database. Exit all Claude/Codex sessions.${rerun}`;
+        remediation = `A live session is holding the database. Exit all Claude Code, Codex and Gemini sessions.${rerun}`;
       } else if (/expected WAL journal_mode/i.test(emsg)) {
         remediation =
           'recall could not enable WAL on this filesystem (e.g. a network / virtual mount). ' +

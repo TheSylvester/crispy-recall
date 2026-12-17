@@ -28,8 +28,7 @@
  * @module recall/session-classifier
  */
 
-import { geminiConversationId } from './transcript-layout.js';
-import type { TranscriptVendor } from './transcript-layout.js';
+import { geminiConversationId, type TranscriptVendor } from './transcript-layout.js';
 import { getDb } from '../db.js';
 import { dbPath } from '../paths.js';
 import { log } from '../log.js';
@@ -148,18 +147,20 @@ export function classifySession(args: ClassifyArgs): SessionClassification {
     };
   }
 
-  if (vendor === 'claude') return classifyClaude(sessionId, normPath, base, hook);
-  if (vendor === 'gemini') {
-    const id = geminiConversationId(normPath) ?? sessionId;
-    const parent = args.geminiParent ?? (hook?.isSubagent ? hook.payloadSessionId : undefined);
-    return {
-      kind: parent || hook?.isSubagent ? 'agent' : 'root',
-      canonicalSessionId: id, parentSessionId: parent ?? null,
-      agentDepth: null, agentMeta: null, aliases: [],
-      evidence: args.geminiParent ? 'gemini-summary' : hook ? 'hook' : 'default-root',
-    };
+  switch (vendor) {
+    case 'claude': return classifyClaude(sessionId, normPath, base, hook);
+    case 'codex': return classifyCodex(sessionId, transcriptPath, base, hook);
+    case 'gemini': {
+      const id = geminiConversationId(normPath) ?? sessionId;
+      const parent = args.geminiParent ?? (hook?.isSubagent ? hook.payloadSessionId : undefined);
+      return {
+        kind: parent || hook?.isSubagent ? 'agent' : 'root',
+        canonicalSessionId: id, parentSessionId: parent ?? null,
+        agentDepth: null, agentMeta: null, aliases: [],
+        evidence: args.geminiParent ? 'gemini-summary' : hook ? 'hook' : 'default-root',
+      };
+    }
   }
-  return classifyCodex(sessionId, transcriptPath, base, hook);
 }
 
 function aliasCandidates(

@@ -163,7 +163,7 @@ export async function repairFull(opts: RepairFullOptions = {}): Promise<RepairFu
   if (existsSync(remoteRoot()) && roots.length === 0) {
     console.error(
       `recall repair --full: ${remoteRoot()} exists but enumerates no mirror roots ` +
-      '(<host>/claude or <host>/codex) — refusing to delete the index. ' +
+      '(<host>/claude, <host>/codex or <host>/gemini) — refusing to delete the index. ' +
       'Restore the mirror or remove the empty directory first.',
     );
     return { refused: true, mirrorHosts: [] };

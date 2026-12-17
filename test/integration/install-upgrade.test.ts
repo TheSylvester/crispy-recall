@@ -293,7 +293,7 @@ describe('install-upgrade: legacy delete-mode/v1 DB migrates in place', () => {
     }
 
     expect(res.aborted).toBe(true);
-    expect(res.abortReason).toMatch(/Exit all Claude\/Codex sessions/i);
+    expect(res.abortReason).toMatch(/Exit all Claude Code, Codex and Gemini sessions/i);
     // Snapshot was still taken (rollback artifact preserved).
     expect(res.migration?.snapshotPath).toBeTruthy();
     expect(existsSync(res.migration!.snapshotPath!)).toBe(true);
