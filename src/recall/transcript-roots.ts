@@ -86,6 +86,10 @@ export function geminiHome(): string {
   return resolveRoot('GEMINI_HOME', join(homedir(), '.gemini'));
 }
 
+export function defaultGeminiRoot(): string {
+  return canonicalPath(join(homedir(), '.gemini', 'antigravity-cli'));
+}
+
 export function geminiRoot(): string {
   return canonicalPath(join(geminiHome(), 'antigravity-cli'));
 }

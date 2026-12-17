@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
+import { transcriptVendors } from '../recall/transcript-layout.js';
 import { remoteRoot, transcriptGlob } from '../paths.js';
 import type { MirrorMeta } from '../recall/mirror-meta.js';
 import { type HubVendor, validateRelPath } from './protocol.js';
@@ -41,7 +42,7 @@ export interface MirrorRoot { root: string; vendor: HubVendor }
 export function mirrorRoots(): MirrorRoot[] {
   const out: MirrorRoot[] = [];
   for (const host of mirrorHosts()) {
-    for (const vendor of ['claude', 'codex'] as const) {
+    for (const vendor of transcriptVendors) {
       const root = mirrorVendorRoot(host, vendor);
       try {
         if (statSync(root).isDirectory()) out.push({ root, vendor });

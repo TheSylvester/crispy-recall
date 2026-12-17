@@ -14,9 +14,9 @@ import { getDb } from '../db.js';
 import { readHubConfig, readSatelliteConfig, writeHubConfig } from '../installer/config.js';
 import { dbPath, logsDir, remoteRoot, runDir } from '../paths.js';
 import { getBinaryPath, getModelPath } from '../recall/embedder.js';
-import { sessionIdFromPath } from '../recall/mtime-scan.js';
+import { sessionIdFromPath, vendorPattern, isTranscriptVendor, type TranscriptVendor } from '../recall/transcript-layout.js';
 import { classifySession } from '../recall/session-classifier.js';
-import { defaultClaudeRoot, defaultCodexRoot } from '../recall/transcript-roots.js';
+import { defaultClaudeRoot, defaultCodexRoot, defaultGeminiRoot } from '../recall/transcript-roots.js';
 import { mirrorHostSummary, mirrorHosts, mirrorRoots } from './mirror.js';
 import { WIRE_VERSION } from './protocol.js';
 import {
@@ -278,7 +278,7 @@ function runStatus(json: boolean): number {
  */
 export interface ForeignScanRow {
   sessionId: string;
-  vendor: 'claude' | 'codex';
+  vendor: TranscriptVendor;
   localPath: string;
   mirrorPath: string;
   host: string;
@@ -307,7 +307,7 @@ function mirrorIndex(): Map<string, { path: string; host: string }> {
   };
   for (const { root, vendor } of mirrorRoots()) {
     const host = root.replace(/\\/g, '/').slice(remotePrefix.length).split('/')[0] ?? '';
-    for (const file of globSync(`${root}/**/*.jsonl`, { nodir: true })) {
+    for (const file of globSync(vendorPattern({ root, vendor }), { nodir: true })) {
       const norm = file.replace(/\\/g, '/');
       const raw = sessionIdFromPath(norm, vendor);
       const value = { path: norm, host };
@@ -330,11 +330,11 @@ export function findForeignScans(): ForeignScanRow[] {
        FROM session_provenance
       WHERE transcript_path IS NOT NULL AND transcript_path <> ''`,
   ) as Array<{ sid: string; vendor: string; path: string }>;
-  const known = [prefixOf(remoteRoot()), prefixOf(defaultClaudeRoot()), prefixOf(defaultCodexRoot())];
+  const known = [prefixOf(remoteRoot()), prefixOf(defaultClaudeRoot()), prefixOf(defaultCodexRoot()), prefixOf(defaultGeminiRoot())];
   const mirrors = mirrorIndex();
   const out: ForeignScanRow[] = [];
   for (const row of rows) {
-    if (row.vendor !== 'claude' && row.vendor !== 'codex') continue;
+    if (!isTranscriptVendor(row.vendor)) continue;
     const local = row.path.replace(/\\/g, '/');
     if (known.some((k) => local.startsWith(k))) continue;
     const hit = mirrors.get(`${row.vendor}:${row.sid}`);

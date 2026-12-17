@@ -36,7 +36,7 @@
  * @module satellite/push
  */
 
-import { vendorPattern } from '../recall/transcript-layout.js';
+import { vendorPattern, type TranscriptRoot } from '../recall/transcript-layout.js';
 import {
   appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync,
   statSync, unlinkSync, utimesSync, writeFileSync,
@@ -49,7 +49,7 @@ import { deriveProjectKey } from '../recall/project-key.js';
 import { readSatelliteConfig } from '../installer/config.js';
 import {
   MAX_APPEND_BYTES, MAX_MANIFEST_FILES, HEADER_META,
-  encodeMeta, type AppendConflictResponse, type ManifestFile as WireManifestFile,
+  validateRelPath, encodeMeta, type AppendConflictResponse, type ManifestFile as WireManifestFile,
   type ManifestResponse, type HubVendor, type AppendMeta,
 } from '../hub/protocol.js';
 import { hashFileHead, hashFilePrefix } from '../hub/hash.js';
@@ -183,14 +183,14 @@ function pushLog(line: string): void {
 // Enumeration
 // ---------------------------------------------------------------------------
 
-export interface VendorRoot { vendor: HubVendor; root: string }
+export type VendorRoot = TranscriptRoot;
 
-/** The two transcript roots, honoring CLAUDE_CONFIG_DIR / CODEX_HOME. The
+/** The local transcript roots. The
  *  shared resolver's hub guard cannot fire here: it needs a registered host
  *  record, and a satellite has none — the pusher always reads what it is
  *  configured to push. */
 export function vendorRoots(): VendorRoot[] {
-  return transcriptRoots().filter(r => r.vendor !== 'gemini');
+  return transcriptRoots();
 }
 
 /** `rel` for a file under `root`, forward-slashed. NEVER glob's `posix:true`. */
@@ -436,6 +436,7 @@ async function pushVendor(
   const seen = new Set<string>();
   const files: Array<{ abs: string; rel: string; size: number; mtime: number; named: boolean }> = [];
   const consider = (abs: string, isNamed: boolean) => {
+    if (vr.vendor === 'gemini' && !validateRelPath(vr.vendor, relFor(vr.root, abs)).ok) return;
     const key = resolve(abs);
     if (seen.has(key)) return;
     let st;
@@ -447,6 +448,9 @@ async function pushVendor(
   // The --named file goes first, through the same rel derivation.
   if (named) consider(named, true);
   for (const f of swept) consider(f, false);
+
+  // Older hubs need no Gemini capability when we have nothing to offer.
+  if (vr.vendor === 'gemini' && !files.length) return out;
 
   // ---- manifest batches ----
   // An empty vendor still sends ONE empty manifest: that is how a satellite
@@ -575,6 +579,12 @@ async function sendManifestBatch(
     return { kind: 'skipped', fullSweepDue: false };
   }
 
+  if (vr.vendor === 'gemini' && res.status === 400) {
+    // Wire v1 predates this vendor. Leave the files in the normal spool
+    // for a future sweep and keep older-vendor pushes working.
+    pushLog(`${nowIso()} vendor=gemini manifest replied 400 host=${ctx.host} skipped=${batch.length} check hub version`);
+    return { kind: 'skipped', fullSweepDue: false };
+  }
   if (res.status !== 200) {
     ctx.result.incomplete = true;
     ctx.result.failed += batch.length;
@@ -621,13 +631,16 @@ async function pushFile(
   let size: number;
   try { size = statSync(local.abs).size; } catch { return; }
   let offset = reset ? 0 : hubOffset;
-  if (!reset && offset >= size) {
+  // A sweep can win the race with Stop. A zero-byte final append still
+  // carries the hook's project/parent and proves the mirrored prefix.
+  const sendEvidence = vr.vendor === 'gemini' && local.named && !!(opts.hook || opts.cwd);
+  if (!reset && offset >= size && !(sendEvidence && offset === size)) {
     ctx.result.unchanged++;
     pushLog(`${nowIso()} unchanged host=${ctx.host} vendor=${vr.vendor} path=${local.rel} offset==size`);
     return;
   }
 
-  const cwd = peekCwd(local.abs) ?? (local.named ? (opts.cwd || undefined) : undefined);
+  const cwd = (vr.vendor === 'gemini' ? undefined : peekCwd(local.abs)) ?? (local.named ? (opts.cwd || undefined) : undefined);
   const key = cwd ? deriveProjectKey(cwd).key : undefined;
   const from = offset;
   let recovered = false;
@@ -646,7 +659,7 @@ async function pushFile(
   }
   try {
     let firstChunk = true;
-    while (offset < size) {
+    while (offset < size || (sendEvidence && firstChunk && offset === size)) {
       if (!budgetLeft(ctx)) return;
       const len = Math.min(MAX_APPEND_BYTES, size - offset);
       const buf = Buffer.alloc(len);
@@ -656,7 +669,7 @@ async function pushFile(
         pushLog(`${nowIso()} push-failed host=${ctx.host} vendor=${vr.vendor} path=${local.rel} err=${(e as Error).message}`);
         return;
       }
-      if (read <= 0) break;
+      if (read <= 0 && len > 0) break;
       const body = buf.subarray(0, read);
       const final = offset + read >= size;
       const prefix = prefixPending && offset > 0 && !reset ? hashFilePrefix(local.abs, offset) : null;
@@ -726,6 +739,7 @@ async function pushFile(
         reset = false;
         prefixPending = true;
         try { size = statSync(local.abs).size; } catch { return; }
+        if (sendEvidence && offset === size) { firstChunk = true; continue; }
         if (offset >= size) {
           ctx.result.unchanged++;
           pushLog(`${nowIso()} unchanged host=${ctx.host} vendor=${vr.vendor} path=${local.rel} offset==size`);

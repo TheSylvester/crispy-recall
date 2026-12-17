@@ -351,7 +351,7 @@ describe.skipIf(win32)('hub daemon — proxied queries (fake embedder)', () => {
     expect((await query({ argv: [term, '--project-key', REPO_KEY], cwd: '/home/x/proj' })).status).toBe(400);
     expect((await query({ argv: ['install'], cwd: '/home/x/proj' })).status).toBe(400);
     expect((await query({ argv: ['hub', 'serve'], cwd: '/home/x/proj' })).status).toBe(400);
-    expect((await query({ argv: [term, '--vendor', 'codex'], cwd: '/home/x/proj' })).status).toBe(400);
+    expect((await query({ argv: [term, '--vendor', 'invalid'], cwd: '/home/x/proj' })).status).toBe(400);
     expect((await query({ argv: new Array(65).fill('a'), cwd: '/x' })).status).toBe(400);
     expect((await query({ argv: ['a'.repeat(4097)], cwd: '/x' })).status).toBe(400);
     expect((await query({ argv: ['a\u0000b'], cwd: '/x' })).status).toBe(400);

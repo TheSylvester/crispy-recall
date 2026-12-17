@@ -85,7 +85,7 @@ describe('protocol constants (frozen names)', () => {
     expect(MAX_ARGV).toBe(64);
     expect(MAX_ARGV_STRING).toBe(4096);
     expect(MAX_QUERY_BODY).toBe(64 * 1024);
-    expect([...QUERY_FLAG_ALLOWLIST].sort()).toEqual(['--all', '--limit', '--list', '--no-idf', '--offset', '--raw', '--raw-messages', '--recent', '--reverse', '--since', '--until']);
+    expect([...QUERY_FLAG_ALLOWLIST].sort()).toEqual(['--all', '--limit', '--list', '--no-idf', '--offset', '--raw', '--raw-messages', '--recent', '--reverse', '--since', '--until', '--vendor']);
     expect([...REJECTED_POSITIONALS].sort()).toEqual(['backfill', 'doctor', 'hub', 'install', 'push', 'repair', 'status', 'statusline', 'uninstall']);
     expect(KEY_RE.test('git:' + 'a'.repeat(40))).toBe(true);
     expect(KEY_RE.test('origin:github.com/a/b')).toBe(true);
@@ -95,6 +95,13 @@ describe('protocol constants (frozen names)', () => {
 });
 
 describe('path rules (validateRelPath)', () => {
+  it('accepts only full logs in the Gemini brain layout', () => {
+    const path = 'brain/demo/.system_generated/logs/transcript_full.jsonl';
+    expect(validateRelPath('gemini', path).ok).toBe(true);
+    for (const bad of [path.replace('_full', ''), path.replace('logs', 'logs/chunks'), 'brain/' + path]) {
+      expect(validateRelPath('gemini', bad).ok).toBe(false);
+    }
+  });
   it('accepts a plain claude path and a Unicode segment', () => {
     expect(validateRelPath('claude', 'projects/-home-u-dev/abc.jsonl').ok).toBe(true);
     expect(validateRelPath('claude', 'projects/日本語/ünïcode-☃.jsonl').ok).toBe(true);
@@ -187,7 +194,8 @@ describe('query body + argv rules', () => {
     if (!r.ok) expect(r.reason).toBe('--project must be resolved on the satellite');
     expect(buildHubArgv({ argv: ['x', '--project-key', 'path:/y'], cwd: '/x' }).ok).toBe(false);
     expect(buildHubArgv({ argv: ['x', '--help'], cwd: '/x' }).ok).toBe(false);
-    expect(buildHubArgv({ argv: ['x', '--vendor', 'codex'], cwd: '/x' }).ok).toBe(false);
+    expect(buildHubArgv({ argv: ['x', '--vendor', 'unknown'], cwd: '/x' }).ok).toBe(false);
+    expect(buildHubArgv({ argv: ['x', '--vendor', 'gemini'], cwd: '/x' }).ok).toBe(true);
     for (const p of REJECTED_POSITIONALS) expect(buildHubArgv({ argv: [p], cwd: '/x' }).ok).toBe(false);
   });
   it('strips --context <n>, appends scope + --no-catchup, and never scopes with --all', () => {

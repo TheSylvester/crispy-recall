@@ -51,6 +51,7 @@ function childEnv(): NodeJS.ProcessEnv {
     RECALL_REMOTE_ROOT: join(sandbox, 'remote'),
     CLAUDE_CONFIG_DIR: claudeDir,
     CODEX_HOME: codexDir,
+    GEMINI_HOME: join(sandbox, 'gemini'),
     RECALL_LOG_LEVEL: 'error',
   };
 }
@@ -577,4 +578,19 @@ describe('push-pending', () => {
   it('decodes every meta header it sent', () => {
     expect(decodeMeta('!!!not-json!!!')).toBeInstanceOf(Error);
   });
+});
+
+it('a pre-Gemini hub rejects the new vendor without breaking Claude or Codex pushes', async () => {
+  const old = await startStubHub({ manifestStatuses: [200, 200, 400] });
+  try {
+    makeSatellite(old.url, old.token);
+    claudeTranscript('old', '/example');
+    codexTranscript('/example');
+    const dir = join(sandbox, 'gemini', 'antigravity-cli', 'brain', 'test', '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'transcript_full.jsonl'), '{}\n');
+    expect((await runPushBundle()).code).toBe(0);
+    expect(old.by('/v1/push/append').map(r => r.query.get('vendor'))).toEqual(['claude', 'codex']);
+    expect(pushLog()).toContain('vendor=gemini manifest replied 400');
+  } finally { await old.close(); }
 });

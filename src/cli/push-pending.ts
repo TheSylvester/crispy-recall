@@ -12,6 +12,7 @@
  * @module cli/push-pending
  */
 
+import { geminiConversationId } from '../recall/transcript-layout.js';
 import { runPush, type PushHookMeta } from '../satellite/push.js';
 
 function flagValue(argv: string[], name: string): string | undefined {
@@ -32,6 +33,9 @@ export function parsePushArgv(argv: string[]): Parameters<typeof runPush>[0] {
   }
   return {
     ...(named ? { named } : {}),
+    // Only Stop knows an agy session's cwd and parent. A concurrent sweep
+    // cannot substitute for this named push.
+    ...(named && geminiConversationId(named) ? { lockWaitMs: 5000, proceedWithoutLock: true } : {}),
     ...(cwd ? { cwd } : {}),
     ...(hook ? { hook } : {}),
     ...(argv.includes('--full') ? { full: true } : {}),

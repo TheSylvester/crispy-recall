@@ -69,7 +69,7 @@ function deps(): PushIngestDeps & { embeds: string[]; lines: string[]; refused: 
 }
 
 /** Write a mirror file + sidecar for host/vendor/rel; return the job. */
-function stageMirror(host: string, rel: string, body: string, meta: PushIngestJob['meta'], vendor: 'claude' | 'codex' = 'claude'): PushIngestJob {
+function stageMirror(host: string, rel: string, body: string, meta: PushIngestJob['meta'], vendor: PushIngestJob['vendor'] = 'claude'): PushIngestJob {
   const abs = mirrorFilePath(host, vendor, rel);
   mkdirSync(join(abs, '..'), { recursive: true });
   writeFileSync(abs, body);
@@ -695,4 +695,19 @@ describe.skipIf(win32)('doctor hub section', () => {
       writeFileSync(hostsFile, saved);
     }
   });
+});
+
+it('a Gemini mirror sweep recovers project and parent from the sidecar alone', async () => {
+  const sid = randomUUID();
+  const rel = `brain/${sid}/.system_generated/logs/transcript_full.jsonl`;
+  const body = JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', step_index: 1, content: 'example' });
+  const job = stageMirror('agy', rel, body, {
+    cwd: '/sat', key: 'path:/sat', hook: { isSubagent: true, payloadSessionId: 'parent' },
+  }, 'gemini');
+  await runMirrorSweep();
+  const db = getDb(dbPath());
+  expect(db.get('SELECT * FROM messages WHERE session_id=?', [sid]))
+    .toMatchObject({ retrieval_class: 'agent', project_id: '/sat', project_key: 'path:/sat' });
+  expect(db.get('SELECT * FROM session_provenance WHERE transcript_path=?', [job.abs]))
+    .toMatchObject({ vendor: 'gemini', parent_session_id: 'parent' });
 });

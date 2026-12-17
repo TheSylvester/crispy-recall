@@ -12,7 +12,7 @@
  * @module hub/protocol
  */
 
-import type { TranscriptVendor } from '../recall/transcript-layout.js';
+import { geminiConversationId, isTranscriptVendor, layouts, type TranscriptVendor } from '../recall/transcript-layout.js';
 import { HEX64_RE } from './hash.js';
 import type { MirrorMeta } from '../recall/mirror-meta.js';
 
@@ -31,7 +31,7 @@ export const REL_PATH_RE = /^[^\x00-\x1f\/]+(\/[^\x00-\x1f\/]+)*\.jsonl$/u;
 /** The only `--` tokens a proxied query may carry (besides the stripped `--context`). */
 export const QUERY_FLAG_ALLOWLIST: Set<string> = new Set([
   '--limit', '--offset', '--since', '--until', '--all', '--reverse', '--recent',
-  '--raw', '--raw-messages', '--no-idf', '--list',
+  '--raw', '--raw-messages', '--no-idf', '--list', '--vendor',
 ]);
 
 /** Positionals a proxied query may never carry — they are commands, not queries. */
@@ -264,12 +264,15 @@ export function validateRelPath(
   if (!REL_PATH_RE.test(rel)) return { ok: false, reason: 'path is not a .jsonl path of non-empty segments without control characters' };
   const segments = rel.split('/');
   if (segments.some((s) => s === '.' || s === '..')) return { ok: false, reason: 'path contains a . or .. segment' };
-  const prefix = vendor === 'claude' ? 'projects/' : 'sessions/';
+  const prefix = layouts[vendor].prefix + '/';
   if (!rel.startsWith(prefix)) return { ok: false, reason: `path must begin with ${prefix} for vendor ${vendor}` };
+  if (vendor === 'gemini' && (segments.length !== 5 || !geminiConversationId(rel))) {
+    return { ok: false, reason: 'expected a full Antigravity transcript' };
+  }
   return { ok: true };
 }
 
 /** `vendor` query/body value → HubVendor, or null. */
 export function parseVendor(v: unknown): HubVendor | null {
-  return v === 'claude' || v === 'codex' ? v : null;
+  return isTranscriptVendor(v) ? v : null;
 }

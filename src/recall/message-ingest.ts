@@ -206,14 +206,19 @@ export async function ingestSessionMessages(
   // 0. Classify FIRST — the canonical id must be resolved BEFORE the Codex
   //    adapter synthesizes message_ids from it (message_id is the dedup PK;
   //    ingesting one child under two identities would insert it twice).
-  const summary = vendor === 'gemini' && !isUnderRemoteRoot(transcriptPath) && !options?.hook
+  // A Gemini mirror has no inline cwd or parent. On sweep/repair recover
+  // both from its own satellite sidecar, never the hub's summaries database.
+  const mirrored = isUnderRemoteRoot(transcriptPath);
+  const sidecar = mirrored ? readMirrorMeta(transcriptPath) : null;
+  const hook = options?.hook ?? (vendor === 'gemini' ? sidecar?.hook : undefined);
+  const summary = vendor === 'gemini' && !mirrored && !hook
     ? geminiSummary(geminiRoot(), sessionId) : undefined;
   const classification = classifySession({
     geminiParent: summary?.parent,
     sessionId,
     transcriptPath,
     vendor,
-    ...(options?.hook ? { hook: options.hook } : {}),
+    hook,
   });
   if (classification.unresolvable) {
     return {
@@ -271,7 +276,7 @@ export async function ingestSessionMessages(
   //    transcript's own entries (both Claude and Codex adapters carry it).
   //    Without this fallback every backfilled session lands with a NULL
   //    project_id and is invisible to project-scoped (default) recall search.
-  const rawProjectId = options?.projectId ?? summary?.cwd ?? entriesCwd(rawEntries);
+  const rawProjectId = options?.projectId ?? summary?.cwd ?? entriesCwd(rawEntries) ?? (vendor === 'gemini' ? sidecar?.cwd : undefined);
   const projectId = rawProjectId ? normalizePath(rawProjectId) : null;
 
   //    project_key (spec §4.2): repo identity beside the cwd string. An
@@ -292,13 +297,13 @@ export async function ingestSessionMessages(
     return k !== null && wslUncToPosix(rawProjectId!) ? upgradeLocalPathKey(k) : k;
   };
   const sidecarKey = (): string | null => {
-    const k = readMirrorMeta(transcriptPath)?.key;
+    const k = sidecar?.key;
     return k === undefined ? null : upgradeLocalPathKey(k);
   };
   const projectKey = rawProjectId
     ? (options?.projectKey !== undefined
         ? options.projectKey
-        : (isUnderRemoteRoot(transcriptPath)
+        : (mirrored
             ? sidecarKey()
             : localKey()))
     : null;

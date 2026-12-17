@@ -264,7 +264,7 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
     if (parsed instanceof Error || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return sendJson(res, 400, { error: 'manifest body must be a JSON object' });
     const m = parsed as Record<string, unknown>;
     const vendor = parseVendor(m['vendor']);
-    if (!vendor) return sendJson(res, 400, { error: 'vendor must be claude or codex' });
+    if (!vendor) return sendJson(res, 400, { error: 'vendor must be claude, codex or gemini' });
     if (typeof m['full'] !== 'boolean') return sendJson(res, 400, { error: 'full must be a boolean' });
     const files = m['files'];
     if (!Array.isArray(files)) return sendJson(res, 400, { error: 'files must be an array' });
@@ -328,7 +328,7 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
 
   async function handleAppend(req: IncomingMessage, res: ServerResponse, host: string, url: URL): Promise<void> {
     const vendor = parseVendor(url.searchParams.get('vendor'));
-    if (!vendor) return reject(req, res, 400, { error: 'vendor must be claude or codex' });
+    if (!vendor) return reject(req, res, 400, { error: 'vendor must be claude, codex or gemini' });
     const offsetRaw = url.searchParams.get('offset');
     if (offsetRaw === null || !/^\d+$/.test(offsetRaw)) return reject(req, res, 400, { error: 'offset must be a non-negative integer' });
     const offset = Number(offsetRaw);

@@ -348,3 +348,28 @@ describe.skipIf(win32)('mirror sweep', () => {
     }
   }, 60_000);
 });
+
+it('Gemini Stop supplies missing provenance even when a sweep already pushed every byte', async () => {
+  const sid = randomUUID();
+  const parent = randomUUID();
+  setEnv('GEMINI_HOME', join(satTmp, 'gemini'));
+  const dir = join(satTmp, 'gemini', 'antigravity-cli', 'brain', sid, '.system_generated', 'logs');
+  mkdirSync(dir, { recursive: true });
+  const named = join(dir, 'transcript_full.jsonl');
+  const text = JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', step_index: 1,
+    content: '<USER_REQUEST>sample</USER_REQUEST>', cwd: '/ignored' }) + '\n';
+  writeFileSync(named, text);
+  writeFileSync(join(dir, 'transcript.jsonl'), text);
+  await push();
+  expect(await waitRows(sid, 1)).toBe(true);
+  const row = () => dbRows(hubSb.dbFile, 'SELECT project_key, project_id, retrieval_class FROM messages WHERE session_id=?', [sid])[0];
+  expect(row()).toEqual({ project_key: null, project_id: null, retrieval_class: 'hot' });
+  const result = await runPush({ named, cwd: '/example', hook: { isSubagent: true, payloadSessionId: parent }, allowFullSweep: false });
+  expect(result.failed).toBe(0);
+  expect(await waitFor(() => row()?.retrieval_class === 'agent', 5000)).toBe(true);
+  expect(row()).toMatchObject({ project_id: '/example', project_key: 'path:/example' });
+  expect(dbRows(hubSb.dbFile, 'SELECT parent_session_id FROM session_provenance WHERE session_id=?', [sid]))
+    .toEqual([{ parent_session_id: parent }]);
+  expect(rowsFor(sid)).toHaveLength(1);
+  expect(existsSync(join(hubSb.remote, HOST, 'gemini', 'brain', sid, '.system_generated', 'logs', 'transcript.jsonl'))).toBe(false);
+}, 30_000);

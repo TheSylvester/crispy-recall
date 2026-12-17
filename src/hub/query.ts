@@ -17,7 +17,7 @@ import { binDir } from '../paths.js';
 import { upgradeLocalPathKey } from '../recall/project-key.js';
 import { normalizePath } from '../url-path-resolver.js';
 import {
-  KEY_RE, MAX_ARGV, MAX_ARGV_STRING, QUERY_FLAG_ALLOWLIST, REJECTED_POSITIONALS,
+  KEY_RE, parseVendor, MAX_ARGV, MAX_ARGV_STRING, QUERY_FLAG_ALLOWLIST, REJECTED_POSITIONALS,
   type QueryRequest, type QueryResponse,
 } from './protocol.js';
 
@@ -36,7 +36,7 @@ export const HUB_QUERY_TIMEOUT_MS = 120_000;
 export const HUB_DRAIN_CAP_MS = 10_000;
 
 /** Flags whose next token is a value, never a positional. */
-const VALUE_FLAGS = new Set(['--limit', '--offset', '--since', '--until']);
+const VALUE_FLAGS = new Set(['--limit', '--offset', '--since', '--until', '--vendor']);
 
 export function hubCliPath(): string {
   return process.env['RECALL_HUB_CLI'] ?? join(binDir(), 'recall.js');
@@ -96,6 +96,7 @@ export function buildHubArgv(req: QueryRequest): { ok: true; argv: string[] } | 
     if (a === '--context') { i++; continue; }
     if (a === '--project' || a === '--project-key') return { ok: false, reason: '--project must be resolved on the satellite' };
     if (a.startsWith('--')) {
+      if (a === '--vendor' && !parseVendor(req.argv[i + 1])) return { ok: false, reason: 'invalid vendor' };
       if (!QUERY_FLAG_ALLOWLIST.has(a)) return { ok: false, reason: `flag ${a} is not allowed on a proxied query` };
       out.push(a);
       if (VALUE_FLAGS.has(a)) expectValue = true;
