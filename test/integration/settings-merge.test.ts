@@ -8,12 +8,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { mergeStopHook, removeStopHook } from '../../src/installer/settings-merge.js';
+import { mergeStopHook, removeStopHook, stopCommand } from '../../src/installer/settings-merge.js';
 
 const HOOK = '/home/u/.recall/bin/stop-hook.js';
-// The hook command pins the installing Node's execPath (ABI-lock survival) and
-// quotes both paths — see settings-merge.ts mergeStopHook.
-const CMD = `"${process.execPath}" "${HOOK}"`;
+const CMD = stopCommand(HOOK);
 
 let dir: string;
 function setup(content: string, name = 'settings.json'): string {

@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { tmpdir, platform, arch } from 'node:os';
 import { _setTestRoot, binDir, modelsDir, dbPath } from '../../src/paths.js';
 import { _resetDb } from '../../src/db.js';
+import { stopCommand } from '../../src/installer/settings-merge.js';
 import { runInstall } from '../../src/installer/install.js';
 import { runUninstall } from '../../src/installer/uninstall.js';
 import { geminiHooksPath, geminiSkillPath, editGeminiHook, inspectGemini } from '../../src/installer/gemini.js';
@@ -129,7 +130,7 @@ describe('install-roundtrip', () => {
     const subRecall = recallEntries(settings.hooks.SubagentStop);
     expect(stopRecall).toHaveLength(1);
     expect(subRecall).toHaveLength(1);
-    expect(stopRecall[0].hooks[0].command).toContain(join(binDir(), 'stop-hook.js'));
+    expect(stopRecall[0].hooks[0].command).toBe(stopCommand(join(binDir(), 'stop-hook.js')));
     expect(settings.hooks.Stop.some((e: any) => e.hooks[0].command === 'node /pre/existing.js')).toBe(true);
     expect(settings.hooks.PreToolUse[0].hooks[0].command).toBe('echo keep-me');
 
@@ -146,7 +147,7 @@ describe('install-roundtrip', () => {
     expect(inspectGemini()?.status).toBe('disabled');
     const hooks = JSON.parse(readFileSync(geminiHooksPath(), 'utf8'));
     expect(hooks.herdr.Stop[0].command).toBe('keep');
-    expect(hooks.recall.Stop).toEqual([{ type: 'command', command: expect.stringContaining(join(binDir(), 'stop-hook.js')), timeout: 10 }]);
+    expect(hooks.recall.Stop).toEqual([{ type: 'command', command: stopCommand(join(binDir(), 'stop-hook.js')), timeout: 10 }]);
     expect(editGeminiHook(geminiHooksPath(), join(binDir(), 'stop-hook.js')).changed).toBe(false);
     expect(readFileSync(geminiSkillPath(), 'utf8')).toContain('Antigravity CLI');
     const skillDir = dirname(geminiSkillPath());

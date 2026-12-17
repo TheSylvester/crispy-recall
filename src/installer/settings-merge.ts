@@ -107,10 +107,10 @@ export function isRecallCommand(cmd: string | undefined): boolean {
   const m = /^\s*(?:"([^"\r\n]+)"|([^\s"'`;|&<>$()]+))\s+(?:"([^"\r\n]+)"|([^\s"'`;|&<>$()]+))\s*$/.exec(cmd);
   if (!m) return false;
   const executable = (m[1] ?? m[2]!).replace(/\\/g, '/').split('/').pop();
-  const script = m[3] ?? m[4]!;
+  const script = (m[3] ?? m[4]!).replaceAll('\\', '/');
   if (!/^node(?:\.exe)?$/i.test(executable ?? '')) return false;
-  return /(?:^|[\\/])stop-hook\.js$/.test(script) &&
-    (/(^|[\\/])\.recall[\\/]/.test(script) || script === join(binDir(), 'stop-hook.js'));
+  return script.endsWith('/stop-hook.js') &&
+    (/(^|\/)\.recall\//.test(script) || script === join(binDir(), 'stop-hook.js').replaceAll('\\', '/'));
 }
 
 function findRecallEntry(arr: HookEntry[]): { entry: HookEntry; cmd: HookCommand } | null {
@@ -123,8 +123,18 @@ function findRecallEntry(arr: HookEntry[]): { entry: HookEntry; cmd: HookCommand
   return null;
 }
 
-export function stopCommand(script: string): string {
-  return `"${stableNodePath()}" "${script}"`;
+/**
+ * Prefer the installing Node for SQLite ABI compatibility. PowerShell treats a
+ * quoted executable as a string. For space-free Windows scripts use a command
+ * all three shells can run, preserving an existing PATH-based fix on reinstall.
+ */
+export function stopCommand(script: string, current?: string): string {
+  const node = stableNodePath();
+  if (process.platform !== 'win32' || /\s/.test(script)) return `"${node}" "${script}"`;
+  const path = script.replaceAll('\\', '/');
+  const unpinned = `node ${path}`;
+  if (/\s/.test(node) || current === unpinned) return unpinned;
+  return `${node.replaceAll('\\', '/')} ${path}`;
 }
 
 function makeEntry(command: string): HookEntry {
@@ -141,18 +151,6 @@ function makeEntry(command: string): HookEntry {
  * absent. `hookScriptPath` is the absolute path to the staged stop-hook.js.
  */
 export function mergeStopHook(filePath: string, hookScriptPath: string): MergeResult {
-  // Pin the installing Node's absolute path (not a bare `node`). The
-  // better-sqlite3 addon is ABI-locked to the Node it was built for, so the
-  // hook must run under that exact interpreter — a PATH `node` that later
-  // points at a different major would fail to load the binding. Use the
-  // upgrade-stable public path (stableNodePath): process.execPath resolves to
-  // the versioned Homebrew Cellar, which `brew upgrade node` deletes, so pin
-  // the shim that survives upgrades instead (a no-op off Homebrew). Quote BOTH
-  // paths: ~/.recall or a user home can contain spaces. `isRecallCommand` is
-  // path-based (matches stop-hook.js + a recall marker), so it still recognizes
-  // this pinned form and heals a stale command in place (idempotent when the
-  // pinned node is unchanged; rewrites on an ABI/node-path change).
-  const desiredCommand = stopCommand(hookScriptPath);
   const exists = existsSync(filePath);
   const raw = exists ? readFileSync(filePath, 'utf-8') : null;
   const obj: SettingsShape = raw && raw.trim().length > 0 ? parseTolerant(raw) : {};
@@ -163,6 +161,7 @@ export function mergeStopHook(filePath: string, hookScriptPath: string): MergeRe
   for (const name of HOOK_ARRAYS) {
     const arr = Array.isArray(obj.hooks[name]) ? obj.hooks[name]! : [];
     const found = findRecallEntry(arr);
+    const desiredCommand = stopCommand(hookScriptPath, found?.cmd.command);
     if (!found) {
       // Not ours to own → add our own direct entry. A user wrapper that happens
       // to run the same invocation (`sh -c 'notify; "<node>" "<hook>"'`) will

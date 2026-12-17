@@ -33,7 +33,7 @@ export function editGeminiHook(path: string, script?: string): MergeResult {
   const { raw, config, group, stops } = load(path);
   const existing = stops.find(ours);
   if (script) {
-    const command = stopCommand(script);
+    const command = stopCommand(script, existing?.command);
     if (existing?.command === command && existing.timeout === 10) return { changed: false };
     if (existing) Object.assign(existing, { command, timeout: 10 });
     else stops.push({ type: 'command', command, timeout: 10 });
@@ -60,7 +60,7 @@ export function inspectGemini() {
     const { group, stops } = load(paths.hooks);
     const cmd = stops.find(ours);
     const status = group.enabled === false || cmd?.enabled === false ? 'disabled'
-      : !cmd ? 'missing' : cmd.command === stopCommand(join(binDir(), 'stop-hook.js')) ? 'ready' : 'stale';
+      : !cmd ? 'missing' : cmd.command === stopCommand(join(binDir(), 'stop-hook.js'), cmd.command) ? 'ready' : 'stale';
     return { paths, skill, status, ok: true };
   } catch { return { paths, skill, status: 'invalid', ok: false }; }
 }

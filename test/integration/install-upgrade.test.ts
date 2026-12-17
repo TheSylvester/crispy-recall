@@ -23,6 +23,7 @@ import Database from 'better-sqlite3';
 import { Database as WasmDatabase } from 'node-sqlite3-wasm';
 import { _resetDb, getDb } from '../../src/db.js';
 import { dbPath, binDir, runDir } from '../../src/paths.js';
+import { stopCommand } from '../../src/installer/settings-merge.js';
 import { runInstall } from '../../src/installer/install.js';
 import { getBinaryPath, getModelPath } from '../../src/recall/embedder.js';
 import { getEmbedVersionStats, searchMessagesSemantic } from '../../src/recall/message-store.js';
@@ -224,7 +225,7 @@ describe('install-upgrade: legacy delete-mode/v1 DB migrates in place', () => {
     const settings = JSON.parse(readFileSync(join(claudeDir, 'settings.json'), 'utf-8'));
     const stopRecall = recallEntries(settings.hooks.Stop);
     expect(stopRecall).toHaveLength(1);
-    expect(stopRecall[0].hooks[0].command).toContain(join(binDir(), 'stop-hook.js'));
+    expect(stopRecall[0].hooks[0].command).toBe(stopCommand(join(binDir(), 'stop-hook.js')));
     expect(settings.hooks.Stop.some((e: any) => e.hooks[0].command === 'node /pre/existing.js')).toBe(true);
   }, 30_000);
 

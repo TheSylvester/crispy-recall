@@ -7,6 +7,9 @@
   search, list or backfill. Upgrade the hub before pushing Gemini history.
 - Fixed Gemini Stop pushes through symlinked directories on macOS and Linux.
   Skipped named transcripts now appear in `push.log`.
+- Fixed Windows Stop commands for Codex in PowerShell when the script path
+  has no spaces. Reinstalling preserves working `node C:/…/stop-hook.js`
+  commands for Claude Code, Codex and Gemini.
 
 ## 0.4.0 — 2026-09-11
 
