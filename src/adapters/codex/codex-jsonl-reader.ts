@@ -22,6 +22,7 @@ import * as fs from 'fs';
 import { log } from '../../log.js';
 import * as path from 'path';
 import * as os from 'os';
+import { readJsonlRecords } from '../jsonl-records.js';
 import { codexRoot } from '../../recall/transcript-roots.js';
 
 // ============================================================================
@@ -86,29 +87,17 @@ const SESSION_ID_RE = /rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  * Parse a Codex JSONL transcript file into an array of envelopes.
  *
  * Handles malformed lines (skips with log warn), empty lines,
- * and missing trailing newlines. Matches the Claude JSONL reader pattern.
+ * and missing trailing newlines. Files of any size: lines are streamed and
+ * image data is dropped (see jsonl-records.ts).
  *
  * @param filepath - Absolute path to the .jsonl file
  * @returns Array of parsed envelopes in file order
  */
 export function parseCodexJsonlFile(filepath: string): CodexJsonlEnvelope[] {
   try {
-    const content = fs.readFileSync(filepath, 'utf-8');
-    const lines = content.split('\n');
-    const records: CodexJsonlEnvelope[] = [];
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const record = JSON.parse(trimmed) as CodexJsonlEnvelope;
-        records.push(record);
-      } catch (err) {
-        log({ level: 'warn', source: 'codex-jsonl-reader', summary: `Skipping unparseable line: ${(err as Error).message}` });
-      }
-    }
-
-    return records;
+    return readJsonlRecords<CodexJsonlEnvelope>(filepath, (err) => {
+      log({ level: 'warn', source: 'codex-jsonl-reader', summary: `Skipping unparseable line: ${err.message}` });
+    });
   } catch (error) {
     log({ level: 'error', source: 'codex-jsonl-reader', summary: `Failed to read ${filepath}: ${error instanceof Error ? error.message : String(error)}`, data: { filepath, error: String(error) } });
     throw error;

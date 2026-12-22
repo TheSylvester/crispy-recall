@@ -243,7 +243,7 @@ describe('install-service unit text (never reaches systemctl)', () => {
     const unit = renderHubUnit();
     expect(unit).toContain(`ExecStart="${process.execPath}"`);
     expect(unit).toContain('recall.js" hub serve');
-    expect(unit).toContain('Restart=on-failure');
+    expect(unit).toContain('Restart=always');
     expect(unit).toContain('RestartSec=10');
     expect(unit).toContain('StartLimitIntervalSec=0');
     expect(unit).toContain('After=network.target');

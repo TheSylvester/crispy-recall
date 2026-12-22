@@ -12,6 +12,7 @@ import * as fs from "fs";
 import * as crypto from "crypto";
 import { log } from '../../log.js';
 import { normalizePath } from '../../url-path-resolver.js';
+import { readJsonlRecords } from '../jsonl-records.js';
 
 // ============================================================================
 // Claude JSONL Types (private to this module)
@@ -1007,32 +1008,16 @@ export function readJsonlIncremental(
  * - Invalid JSON lines (skips silently)
  * - Empty lines
  * - Missing final newline
+ * - Files of any size (streamed; image data is dropped, see jsonl-records.ts)
  *
  * @param filepath - Path to the .jsonl file
  * @returns Array of parsed ClaudeTranscriptEntry objects
  */
 export function parseJsonlFile(filepath: string): ClaudeTranscriptEntry[] {
   try {
-    const content = fs.readFileSync(filepath, "utf-8");
-    const lines = content.split("\n");
-    const entries: ClaudeTranscriptEntry[] = [];
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        continue; // Skip empty lines
-      }
-      try {
-        const entry = JSON.parse(trimmed) as ClaudeTranscriptEntry;
-        entries.push(entry);
-      } catch (err) {
-        // Skip invalid JSON lines
-        log({ level: 'warn', source: 'claude:jsonl-reader', summary: `Skipping unparseable line: ${(err as Error).message}` });
-        continue;
-      }
-    }
-
-    return entries;
+    return readJsonlRecords<ClaudeTranscriptEntry>(filepath, (err) => {
+      log({ level: 'warn', source: 'claude:jsonl-reader', summary: `Skipping unparseable line: ${err.message}` });
+    });
   } catch (error) {
     log({ level: 'error', source: 'jsonl-reader', summary: `Failed to read JSONL file ${filepath}: ${error instanceof Error ? error.message : String(error)}`, data: { filepath, error: String(error) } });
     throw error;

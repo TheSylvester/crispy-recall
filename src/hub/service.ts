@@ -36,7 +36,9 @@ export function renderHubUnit(): string {
     '[Service]',
     'Type=simple',
     `ExecStart="${process.execPath}" "${join(binDir(), 'recall.js')}" hub serve`,
-    'Restart=on-failure',
+    // Not on-failure: the hub exits 0 on SIGTERM, so an earlyoom kill would be
+    // a clean exit and the hub would stay down. `systemctl stop` still works.
+    'Restart=always',
     'RestartSec=10',
     'TimeoutStopSec=15',
     '',
