@@ -1,9 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { constants } from 'node:buffer';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ELIDED_DATA, ELIDED_DATA_URI, dropImageData, readJsonlRecords } from '../../src/adapters/jsonl-records.js';
-import { countIndexableRecords, extractEntryText, loadTranscriptEntries } from '../../src/recall/message-ingest.js';
+import { _resetDb, getDb } from '../../src/db.js';
+import { _setTestRoot, dbPath } from '../../src/paths.js';
+import { countIndexableRecords, extractEntryText, ingestSessionMessages, loadTranscriptEntries } from '../../src/recall/message-ingest.js';
+import { getMessageByUuid } from '../../src/recall/message-store.js';
+import { mtimeScan } from '../../src/recall/mtime-scan.js';
 
 const MB = 1024 * 1024;
 const b64 = 'iVBORw0KGgo'.repeat(500);
@@ -46,7 +51,66 @@ describe('readJsonlRecords', () => {
   });
 });
 
+describe('files past the V8 string limit', () => {
+  it('reads a file larger than one string can hold', () => {
+    const path = join(dir, 'huge.jsonl');
+    const image = `${JSON.stringify({ source: { type: 'base64', data: 'A'.repeat(8 * MB) } })}\n`;
+    const fd = openSync(path, 'w');
+    let size = 0;
+    while (size <= constants.MAX_STRING_LENGTH) size += writeSync(fd, image);
+    writeSync(fd, '{"last":true}\n');
+    closeSync(fd);
+    const records = readJsonlRecords<Record<string, unknown>>(path, () => { throw new Error('bad line'); });
+    expect(records.at(-1)).toEqual({ last: true });
+    expect(records[0]).toEqual({ source: { type: 'base64', data: ELIDED_DATA } });
+  }, 60_000);
+
+  it('a line too long to decode fails the ingest: no watermark, no cleared rows', async () => {
+    const restore = _setTestRoot(dir);
+    _resetDb();
+    const project = join(dir, 'claude', 'projects', 'p');
+    mkdirSync(project, { recursive: true });
+    const path = join(project, 's1.jsonl');
+    writeFileSync(path, JSON.stringify({
+      type: 'user', uuid: 'keep-me', sessionId: 's1', timestamp: '2026-12-22T00:00:00Z',
+      message: { role: 'user', content: `durable ${'x'.repeat(2 * MB)}` },
+    }));
+    const decode = Buffer.prototype.toString;
+    try {
+      expect((await ingestSessionMessages('s1', path, 'claude')).chunksCreated).toBe(1);
+      // Stand-in for a >512 MB line, which would need >1 GB of memory here.
+      const spy = vi.spyOn(Buffer.prototype, 'toString').mockImplementation(function (this: Buffer, ...args) {
+        if (this.length > MB) throw Object.assign(new Error('Cannot create a string longer'), { code: 'ERR_STRING_TOO_LONG' });
+        return decode.apply(this, args);
+      });
+      try {
+        expect((await ingestSessionMessages('s1', path, 'claude', { force: true })).error).toMatch('Cannot create a string');
+        const scan = await mtimeScan({ roots: [{ vendor: 'claude', root: join(dir, 'claude') }] });
+        expect(scan).toMatchObject({ scanned: 1, failed: 1, ingested: 0 });
+      } finally { spy.mockRestore(); }
+      expect(getMessageByUuid('s1', 'keep-me')?.message_text).toMatch(/^durable/);
+      expect(getDb(dbPath()).all('SELECT * FROM ingest_watermark')).toEqual([]);
+    } finally { _resetDb(); restore(); }
+  });
+});
+
 describe('dropImageData', () => {
+  it('drops Codex generated images and user_message image lists', () => {
+    const uri = `data:image/png;base64,${b64}`;
+    const record = {
+      payload: { type: 'image_generation_call', result: b64 },
+      event: { type: 'user_message', message: 'hi', images: [uri, 'https://example.com/a.png'] },
+    };
+    dropImageData(record);
+    expect(record.payload.result).toBe(ELIDED_DATA);
+    expect(record.event).toEqual({ type: 'user_message', message: 'hi', images: [ELIDED_DATA_URI, 'https://example.com/a.png'] });
+  });
+
+  it('keeps a record nested deeper than the call stack', () => {
+    const depth = 100_000;
+    expect(read(`{"a":1,"deep":${'['.repeat(depth)}${']'.repeat(depth)}}\n{"b":2}`)).toMatchObject({ records: [{ a: 1 }, { b: 2 }], bad: 0 });
+  });
+
   it('drops every known image field at any depth', () => {
     const record = {
       message: { content: [{ type: 'tool_result', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: b64 } }] }] },

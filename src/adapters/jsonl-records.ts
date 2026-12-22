@@ -16,6 +16,8 @@ const NEWLINE = 0x0a;
 
 /** Shorter values are kept: dropping them saves nothing. */
 const MIN_ELIDED_CHARS = 1024;
+/** Codex records whose `result` is a generated image. */
+const IMAGE_RESULT_TYPES: ReadonlySet<unknown> = new Set(['Extension', 'image_generation_call', 'image_generation_end']);
 const BASE64_HEAD_RE = /^[A-Za-z0-9+/=\r\n]+$/;
 
 // Constants, never a slice of the original value: a V8 sliced string keeps its
@@ -34,9 +36,9 @@ function elidedValue(parent: Record<string, unknown>, key: string, value: string
     case 'image_url': return value.startsWith('data:') ? ELIDED_DATA_URI : null;
     // Claude content blocks: { type: 'base64', media_type, data }.
     case 'data': return parent['type'] === 'base64' ? ELIDED_DATA : null;
-    // Claude toolUseResult.file.base64, and Codex Extension items (image tools).
+    // Claude toolUseResult.file.base64.
     case 'base64': return isBase64(value) ? ELIDED_DATA : null;
-    case 'result': return parent['type'] === 'Extension' && isBase64(value) ? ELIDED_DATA : null;
+    case 'result': return IMAGE_RESULT_TYPES.has(parent['type']) && isBase64(value) ? ELIDED_DATA : null;
     default: return null;
   }
 }
@@ -45,43 +47,68 @@ function isBase64(value: string): boolean {
   return BASE64_HEAD_RE.test(value.slice(0, MIN_ELIDED_CHARS));
 }
 
-/** Replace image data anywhere in a freshly parsed record, in place. */
-export function dropImageData(node: unknown): void {
-  if (node === null || typeof node !== 'object') return;
-  if (Array.isArray(node)) {
-    for (const item of node) dropImageData(item);
-    return;
-  }
-  const record = node as Record<string, unknown>;
-  for (const key of Object.keys(record)) {
-    const value = record[key];
-    if (typeof value === 'string') {
-      const elided = elidedValue(record, key, value);
-      if (elided !== null) record[key] = elided;
-    } else {
-      dropImageData(value);
+/**
+ * Replace image data anywhere in a freshly parsed record, in place.
+ * Iterative: JSON.parse accepts nesting far deeper than the call stack allows.
+ */
+export function dropImageData(root: unknown): void {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (node === null || typeof node !== 'object') continue;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (item !== null && typeof item === 'object') stack.push(item);
+      }
+      continue;
+    }
+    const record = node as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      const value = record[key];
+      if (typeof value === 'string') {
+        const elided = elidedValue(record, key, value);
+        if (elided !== null) record[key] = elided;
+      } else if (key === 'images' && Array.isArray(value)) {
+        // Codex user_message.images: an array of data URIs.
+        record[key] = value.map(v => typeof v === 'string' ? elidedValue(record, 'image_url', v) ?? v : v);
+      } else if (value !== null && typeof value === 'object') {
+        stack.push(value);
+      }
     }
   }
 }
 
-/** Yield each line's bytes, without its newline. The last line may lack one. */
-function* readLines(filepath: string): Generator<Buffer> {
+/** Read exactly `[start, end)`; shorter only if the file was truncated. */
+function readRange(fd: number, start: number, end: number): Buffer {
+  const out = Buffer.allocUnsafe(end - start);
+  let done = 0;
+  for (let n; done < out.length && (n = readSync(fd, out, done, out.length - done, start + done)) > 0;) done += n;
+  return out.subarray(0, done);
+}
+
+/**
+ * Yield each line's text, without its newline. The last line may lack one.
+ *
+ * A line that crosses a chunk is read again as one exact buffer: collecting
+ * and joining its chunks would hold the line twice.
+ */
+function* readLines(filepath: string): Generator<string> {
   const fd = openSync(filepath, 'r');
   try {
     const chunk = Buffer.allocUnsafe(CHUNK_BYTES);
-    let pending: Buffer[] = [];
-    for (let n; (n = readSync(fd, chunk, 0, chunk.length, null)) > 0;) {
+    let position = 0;
+    let lineStart = 0;
+    for (let n; (n = readSync(fd, chunk, 0, chunk.length, position)) > 0; position += n) {
       const bytes = chunk.subarray(0, n);
-      let start = 0;
-      for (let end; (end = bytes.indexOf(NEWLINE, start)) >= 0; start = end + 1) {
-        const tail = bytes.subarray(start, end);
-        yield pending.length === 0 ? tail : Buffer.concat([...pending, tail]);
-        pending = [];
+      for (let from = 0, i; (i = bytes.indexOf(NEWLINE, from)) >= 0; from = i + 1) {
+        // Decode whole lines only, so no multi-byte character is ever split.
+        yield lineStart >= position
+          ? bytes.toString('utf8', from, i)
+          : readRange(fd, lineStart, position + i).toString('utf8');
+        lineStart = position + i + 1;
       }
-      // Copy: the next read overwrites `chunk`.
-      if (start < n) pending.push(Buffer.from(bytes.subarray(start)));
     }
-    if (pending.length > 0) yield Buffer.concat(pending);
+    if (lineStart < position) yield readRange(fd, lineStart, position).toString('utf8');
   } finally {
     closeSync(fd);
   }
@@ -90,22 +117,25 @@ function* readLines(filepath: string): Generator<Buffer> {
 /**
  * Parse every line of a JSONL file, with image data dropped.
  *
- * Empty lines are skipped. A line that cannot be decoded or parsed goes to
- * `onBadLine` and is skipped. Throws when the file cannot be read.
+ * Empty lines are skipped. Malformed JSON goes to `onBadLine` and is skipped.
+ * Every other failure THROWS, including a single line too long to decode: a
+ * skipped line would look like a clean, shorter transcript, so the watermark
+ * would advance and a force ingest would delete the rows already indexed.
  */
 export function readJsonlRecords<T>(filepath: string, onBadLine: (error: Error) => void): T[] {
   const records: T[] = [];
-  for (const bytes of readLines(filepath)) {
+  for (const line of readLines(filepath)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let record: T;
     try {
-      // Decode whole lines only, so no multi-byte character is ever split.
-      const line = bytes.toString('utf8').trim();
-      if (!line) continue;
-      const record = JSON.parse(line) as T;
-      dropImageData(record);
-      records.push(record);
+      record = JSON.parse(trimmed) as T;
     } catch (error) {
       onBadLine(error as Error);
+      continue;
     }
+    dropImageData(record);
+    records.push(record);
   }
   return records;
 }
