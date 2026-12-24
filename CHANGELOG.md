@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1 — 2026-12-23
+
+- Transcripts over 512 MB now ingest. The readers parse one line at a time and
+  drop base64 image data, so an image-heavy session no longer fails on every
+  scan. Indexed text and message ids are unchanged.
+- The hub service unit uses `Restart=always`, so the hub comes back after a
+  clean exit on SIGTERM.
+
 ## 0.5.0 — 2026-12-16
 
 - Added Gemini (Antigravity CLI) transcript search, session reads, backfill,
