@@ -7,7 +7,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 vi.mock('../../src/recall/message-store.js', () => ({
   searchMessagesFts: vi.fn(() => []),
   searchMessagesSemantic: vi.fn(() => []),
-  getEmbedVersionStats: vi.fn(() => ({ total: 0, current: 0, stale: 0, coverage: 1 })),
+  getEmbedCoverage: vi.fn(() => 1),
 }));
 
 // dualPathSearch now embeds queries through the cross-process coordinator

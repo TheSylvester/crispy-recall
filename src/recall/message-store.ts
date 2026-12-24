@@ -23,6 +23,7 @@ import { getDb } from '../db.js';
 import { dbPath, ensureDir as ensureRecallDir } from '../paths.js';
 import { sanitizeFts5Query } from './query-sanitizer.js';
 import { dotProductQ8 } from './quantize.js';
+import { TopN } from './top-n.js';
 import { EMBED_VERSION, buildEmbedText } from './embed-config.js';
 
 // ============================================================================
@@ -852,10 +853,26 @@ export function getEmbedVersionStats(): EmbedVersionStats {
 }
 
 /**
+ * `getEmbedVersionStats().coverage` for the search path, without its join.
+ *
+ * When no vector at all is stale, every hot subset is fully current, so the
+ * answer is exactly 1. The join runs only while a stale vector exists.
+ */
+export function getEmbedCoverage(): number {
+  try {
+    const stale = db().get('SELECT 1 FROM message_vectors WHERE embed_version != ? LIMIT 1', [EMBED_VERSION]);
+    return stale ? getEmbedVersionStats().coverage : 1;
+  } catch {
+    return 1; // same fail-safe as getEmbedVersionStats
+  }
+}
+
+/**
  * Semantic search over message_vectors using brute-force q8 dot product.
  *
- * Scans all vectors, computes approximate cosine similarity via q8 dot
- * product, and returns the top-N matches joined to messages for metadata.
+ * Streams the vectors, keeps only the top-N by approximate cosine similarity
+ * (q8 dot product), then reads metadata and preview text for those N rows.
+ * Loading metadata for every scanned row cost 1.9 GB and 8 s at 742K vectors.
  * Optionally scoped by project or session.
  *
  * `opts.tolerant` selects the version-filtering mode (default false → hard
@@ -911,23 +928,18 @@ export function searchMessagesSemantic(
     const versionClause = opts?.tolerant ? '' : ' AND mv.embed_version = ?';
     if (!opts?.tolerant) params.push(EMBED_VERSION);
 
-    const rows = db().all(
-      `SELECT mv.message_id, mv.embedding_q8, mv.norm, mv.quant_scale,
-              m.session_id, m.message_seq, m.project_id, m.created_at, m.message_role,
-              SUBSTR(m.message_text, 1, 401) as message_preview_raw
+    const scan = db().prepare(
+      `SELECT mv.rowid AS vector_rowid, mv.embedding_q8, mv.norm, mv.quant_scale
        FROM message_vectors mv
        JOIN messages m ON m.message_id = mv.message_id
        WHERE 1=1${filterClauses}${versionClause}`,
-      params,
     );
-
-    if (rows.length === 0) return [];
 
     // Brute-force q8 dot product scan over filtered vectors
     const MAX_PREVIEW = 400;
-    const scored: Array<{ row: Record<string, unknown>; score: number }> = [];
+    const best = new TopN<number>(limit);
 
-    for (const r of rows) {
+    for (const r of scan.iterate(params)) {
       const row = r as Record<string, unknown>;
 
       const storedNorm = row.norm as number;
@@ -950,12 +962,21 @@ export function searchMessagesSemantic(
       const dotRaw = dotProductQ8(queryQ8, storedQ8);
       const approxCosine = (dotRaw * queryScale * storedScale) / (queryNorm * storedNorm);
 
-      scored.push({ row, score: approxCosine });
+      best.add(row.vector_rowid as number, approxCosine);
     }
 
-    // Sort descending by score, take top-N
-    scored.sort((a, b) => b.score - a.score);
-    const topN = scored.slice(0, limit);
+    const detail = db().prepare(
+      `SELECT m.message_id, m.session_id, m.message_seq, m.project_id, m.created_at, m.message_role,
+              SUBSTR(m.message_text, 1, ${MAX_PREVIEW + 1}) as message_preview_raw
+       FROM message_vectors mv
+       JOIN messages m ON m.message_id = mv.message_id
+       WHERE mv.rowid = ?`,
+    );
+    // A row deleted between the two reads has no detail; leave it out.
+    const topN = best.ranked().flatMap(({ item, score }) => {
+      const row = detail.get([item]) as Record<string, unknown> | undefined;
+      return row ? [{ row, score }] : [];
+    });
 
     return topN.map(({ row, score }) => {
       const raw = row.message_preview_raw as string;

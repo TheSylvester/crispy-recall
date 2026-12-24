@@ -1,0 +1,123 @@
+/**
+ * The streamed semantic scan must return exactly what the former
+ * load-everything-then-sort scan returned: same rows, order, scores and text.
+ * The reference below is that former implementation.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { _setTestRoot, dbPath } from '../../src/paths.js';
+import { _resetDb, getDb } from '../../src/db.js';
+import { getEmbedCoverage, getEmbedVersionStats, searchMessagesSemantic } from '../../src/recall/message-store.js';
+import { EMBED_VERSION } from '../../src/recall/embed-config.js';
+
+const N = 600;
+let home: string;
+let restore: (() => void) | undefined;
+let seed = 11;
+const rnd = (k: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % k;
+
+function seedDb(): void {
+  const d = getDb(dbPath());
+  d.exec('BEGIN');
+  for (let i = 0; i < N; i++) {
+    const id = `m${i}`;
+    const sid = `s${i % 20}`;
+    d.run(
+      `INSERT INTO messages (message_id, session_id, message_seq, message_text, project_id, created_at, message_role, retrieval_class, project_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, sid, i, `é${i} `.repeat(i % 3 ? 20 : 200), `/p/${i % 4}`, 1000 + i, i % 2 ? 'user' : null,
+        i % 17 === 0 ? 'agent' : 'hot', i % 5 ? `git:${i % 3}` : null],
+    );
+    // Eight distinct vectors → long runs of equal scores across the cut.
+    const blob = Buffer.alloc(i % 50 === 0 ? 64 : 768, rnd(8) + 1);
+    d.run(
+      'INSERT INTO message_vectors (message_id, embedding_q8, norm, quant_scale, embed_version) VALUES (?, ?, ?, 1.0, ?)',
+      [id, blob, i % 40 === 0 ? 0 : 100, i % 9 === 0 ? EMBED_VERSION - 1 : EMBED_VERSION],
+    );
+  }
+  for (let i = 0; i < 20; i++) {
+    d.run('INSERT INTO session_provenance (session_id, vendor, kind, updated_at) VALUES (?, ?, ?, 0)',
+      [`s${i}`, i % 2 ? 'codex' : 'claude', 'root']);
+  }
+  d.exec('COMMIT');
+}
+
+function reference(q: Int8Array, limit: number, where: string, params: unknown[], tolerant: boolean) {
+  const rows = getDb(dbPath()).all(
+    `SELECT mv.message_id, mv.embedding_q8, mv.norm, mv.quant_scale,
+            m.session_id, m.message_seq, m.project_id, m.created_at, m.message_role,
+            SUBSTR(m.message_text, 1, 401) as raw
+     FROM message_vectors mv JOIN messages m ON m.message_id = mv.message_id
+     WHERE 1=1 AND m.retrieval_class = 'hot'${where}${tolerant ? '' : ' AND mv.embed_version = ?'}`,
+    tolerant ? params : [...params, EMBED_VERSION],
+  );
+  const scored: Array<{ row: any; score: number }> = [];
+  for (const row of rows) {
+    if (row.norm === 0 || row.embedding_q8.byteLength !== q.byteLength) continue;
+    const v = new Int8Array(row.embedding_q8);
+    let dot = 0;
+    for (let i = 0; i < q.length; i++) dot += q[i]! * v[i]!;
+    scored.push({ row, score: (dot * 0.5 * row.quant_scale) / (2 * row.norm) });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map(({ row, score }) => ({
+    message_id: row.message_id, session_id: row.session_id, message_seq: row.message_seq,
+    project_id: row.project_id, created_at: row.created_at, message_role: row.message_role,
+    rank: -score, match_snippet: '',
+    message_preview: row.raw.slice(0, 400), truncated: row.raw.length > 400,
+  }));
+}
+
+beforeEach(() => {
+  home = join(tmpdir(), `recall-semantic-eq-${randomUUID()}`);
+  mkdirSync(home, { recursive: true });
+  restore = _setTestRoot(home);
+  seedDb();
+});
+afterEach(() => {
+  _resetDb();
+  restore?.();
+  if (existsSync(home)) rmSync(home, { recursive: true, force: true });
+});
+
+describe('streamed semantic scan', () => {
+  const cases: Array<[string, object, string, unknown[]]> = [
+    ['all projects', {}, '', []],
+    ['project key and id', { projectKey: 'git:1', projectId: '/p/2' }, ' AND (m.project_key = ? OR m.project_id = ?)', ['git:1', '/p/2']],
+    ['project id', { projectId: '/p/3' }, ' AND m.project_id = ?', ['/p/3']],
+    ['vendor', { vendor: 'codex' }, ' AND m.session_id IN (SELECT session_id FROM session_provenance WHERE vendor = ?)', ['codex']],
+    ['session', { sessionId: 's4' }, ' AND m.session_id = ?', ['s4']],
+    ['excluded session', { excludeSessionId: 's4' }, ' AND m.session_id != ?', ['s4']],
+    ['dates', { createdFrom: 1100, createdTo: 1400 }, ' AND m.created_at >= ? AND m.created_at <= ?', [1100, 1400]],
+  ];
+  for (const [name, opts, where, params] of cases) {
+    it(`matches the full sort: ${name}`, () => {
+      for (const sign of [1, -1]) {
+        const q = new Int8Array(768).fill(3 * sign);
+        for (const tolerant of [false, true]) {
+          for (const limit of [1, 20, 150, 5000]) {
+            const got = searchMessagesSemantic(q, 2, 0.5, { ...opts, limit, tolerant });
+            expect(got.length).toBeGreaterThan(0);
+            expect(got).toEqual(reference(q, limit, where, params, tolerant));
+          }
+        }
+      }
+    });
+  }
+
+  it('reports the same coverage as the joined statistics', () => {
+    const d = getDb(dbPath());
+    expect(getEmbedCoverage()).toBeLessThan(1);
+    expect(getEmbedCoverage()).toBe(getEmbedVersionStats().coverage);
+    d.run('UPDATE message_vectors SET embed_version = ?', [EMBED_VERSION]);
+    expect(getEmbedCoverage()).toBe(1);
+    // Only an agent row is stale: hot coverage stays 1.
+    d.run(`UPDATE message_vectors SET embed_version = 1 WHERE message_id = 'm17'`);
+    expect(getEmbedCoverage()).toBe(1);
+    d.run('DELETE FROM message_vectors');
+    expect(getEmbedCoverage()).toBe(1);
+  });
+});

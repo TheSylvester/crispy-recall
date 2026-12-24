@@ -37,6 +37,8 @@ export interface RecallStatement {
   run(params?: unknown[]): unknown;
   all(params?: unknown[]): any[];
   get(params?: unknown[]): any;
+  /** Row-at-a-time read for scans too large to hold in memory. */
+  iterate(params?: unknown[]): IterableIterator<any>;
 }
 
 /**
@@ -572,6 +574,7 @@ function createAdapter(raw: RawDatabase): RecallDb {
         run: (p) => st.run(...(p ?? [])),
         all: (p) => st.all(...(p ?? [])),
         get: (p) => st.get(...(p ?? [])),
+        iterate: (p) => st.iterate(...(p ?? [])),
       };
     },
     close: () => raw.close(),

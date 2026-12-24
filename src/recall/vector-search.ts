@@ -23,7 +23,7 @@
 import type { TranscriptVendor } from './transcript-layout.js';
 import { coordinatedQueryEmbed } from './query-embed-coordinator.js';
 import { quantizeToQ8, computeNorm } from './quantize.js';
-import { searchMessagesFts, searchMessagesSemantic, getEmbedVersionStats } from './message-store.js';
+import { searchMessagesFts, searchMessagesSemantic, getEmbedCoverage } from './message-store.js';
 import type { MessageSearchResult } from './message-store.js';
 import { QUERY_PREFIX } from './embed-config.js';
 import { log } from '../log.js';
@@ -126,7 +126,7 @@ export async function dualPathSearch(
   // re-embed progress shows even on the FTS-only fallback (embed failed / no vectors).
   // Below the 0.95 threshold, tolerant mode also scores stale-version vectors so
   // semantic search stays alive during a full re-embed instead of blacking out.
-  const embedCoverage = getEmbedVersionStats().coverage;
+  const embedCoverage = getEmbedCoverage();
   const tolerant = embedCoverage < 0.95;
 
   // Embed the query and quantize
