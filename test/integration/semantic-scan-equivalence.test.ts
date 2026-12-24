@@ -3,7 +3,8 @@
  * load-everything-then-sort scan returned: same rows, order, scores and text.
  * The reference below is that former implementation.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import Database from 'better-sqlite3';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -17,7 +18,7 @@ const N = 600;
 let home: string;
 let restore: (() => void) | undefined;
 let seed = 11;
-const rnd = (k: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % k;
+const rnd = (k: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648 * k | 0; // high bits: the low ones cycle
 
 function seedDb(): void {
   const d = getDb(dbPath());
@@ -31,6 +32,11 @@ function seedDb(): void {
       [id, sid, i, `é${i} `.repeat(i % 3 ? 20 : 200), `/p/${i % 4}`, 1000 + i, i % 2 ? 'user' : null,
         i % 17 === 0 ? 'agent' : 'hot', i % 5 ? `git:${i % 3}` : null],
     );
+  }
+  // Vectors arrive in another order than messages, so the rowids differ.
+  for (let k = 0; k < N; k++) {
+    const i = (k * 7 + 3) % N;
+    const id = `m${i}`;
     // Eight distinct vectors → long runs of equal scores across the cut.
     const blob = Buffer.alloc(i % 50 === 0 ? 64 : 768, rnd(8) + 1);
     d.run(
@@ -87,11 +93,14 @@ describe('streamed semantic scan', () => {
   const cases: Array<[string, object, string, unknown[]]> = [
     ['all projects', {}, '', []],
     ['project key and id', { projectKey: 'git:1', projectId: '/p/2' }, ' AND (m.project_key = ? OR m.project_id = ?)', ['git:1', '/p/2']],
+    ['project key', { projectKey: 'git:1' }, ' AND m.project_key = ?', ['git:1']],
+    ['project, vendor and dates', { projectId: '/p/3', vendor: 'codex', createdFrom: 1101 },
+      ' AND m.project_id = ? AND m.session_id IN (SELECT session_id FROM session_provenance WHERE vendor = ?) AND m.created_at >= ?', ['/p/3', 'codex', 1101]],
     ['project id', { projectId: '/p/3' }, ' AND m.project_id = ?', ['/p/3']],
     ['vendor', { vendor: 'codex' }, ' AND m.session_id IN (SELECT session_id FROM session_provenance WHERE vendor = ?)', ['codex']],
     ['session', { sessionId: 's4' }, ' AND m.session_id = ?', ['s4']],
     ['excluded session', { excludeSessionId: 's4' }, ' AND m.session_id != ?', ['s4']],
-    ['dates', { createdFrom: 1100, createdTo: 1400 }, ' AND m.created_at >= ? AND m.created_at <= ?', [1100, 1400]],
+    ['dates', { createdFrom: 1101, createdTo: 1401 }, ' AND m.created_at >= ? AND m.created_at <= ?', [1101, 1401]],
   ];
   for (const [name, opts, where, params] of cases) {
     it(`matches the full sort: ${name}`, () => {
@@ -107,6 +116,30 @@ describe('streamed semantic scan', () => {
       }
     });
   }
+
+  it('is not affected by another process that writes between the two reads', () => {
+    const d = getDb(dbPath());
+    const q = new Int8Array(768).fill(3);
+    const before = reference(q, 20, '', [], false);
+    const other = new Database(dbPath());
+    const prepare = d.prepare.bind(d);
+    let calls = 0;
+    const spy = vi.spyOn(d, 'prepare').mockImplementation((sql) => {
+      if (++calls === 2) { // the detail statement: the scan is complete
+        other.exec("DELETE FROM message_vectors; DELETE FROM messages WHERE retrieval_class = 'hot'");
+      }
+      return prepare(sql);
+    });
+    try {
+      expect(searchMessagesSemantic(q, 2, 0.5, { limit: 20 })).toEqual(before);
+      expect(calls).toBe(2);
+    } finally {
+      spy.mockRestore();
+      other.close();
+    }
+    // The snapshot is released: the next search sees the deletes.
+    expect(searchMessagesSemantic(q, 2, 0.5, { limit: 20 })).toEqual([]);
+  });
 
   it('reports the same coverage as the joined statistics', () => {
     const d = getDb(dbPath());

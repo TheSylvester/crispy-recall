@@ -860,7 +860,7 @@ export function getEmbedVersionStats(): EmbedVersionStats {
  */
 export function getEmbedCoverage(): number {
   try {
-    const stale = db().get('SELECT 1 FROM message_vectors WHERE embed_version != ? LIMIT 1', [EMBED_VERSION]);
+    const stale = db().get('SELECT 1 FROM message_vectors WHERE embed_version IS NOT ? LIMIT 1', [EMBED_VERSION]);
     return stale ? getEmbedVersionStats().coverage : 1;
   } catch {
     return 1; // same fail-safe as getEmbedVersionStats
@@ -884,6 +884,7 @@ export function searchMessagesSemantic(
   queryScale: number,
   opts?: { limit?: number; projectId?: string; projectKey?: string; sessionId?: string; excludeSessionId?: string; tolerant?: boolean; vendor?: TranscriptVendor; createdFrom?: number; createdTo?: number },
 ): MessageSearchResult[] {
+  let snapshotOpen = false;
   try {
     const limit = opts?.limit ?? 20;
 
@@ -928,8 +929,13 @@ export function searchMessagesSemantic(
     const versionClause = opts?.tolerant ? '' : ' AND mv.embed_version = ?';
     if (!opts?.tolerant) params.push(EMBED_VERSION);
 
+    // One snapshot for both reads: a concurrent delete or re-embed between the
+    // scan and the detail lookups must not lose or alter a winner.
+    db().exec('SAVEPOINT semantic_scan');
+    snapshotOpen = true;
+
     const scan = db().prepare(
-      `SELECT mv.rowid AS vector_rowid, mv.embedding_q8, mv.norm, mv.quant_scale
+      `SELECT mv.message_id, mv.embedding_q8, mv.norm, mv.quant_scale
        FROM message_vectors mv
        JOIN messages m ON m.message_id = mv.message_id
        WHERE 1=1${filterClauses}${versionClause}`,
@@ -937,7 +943,7 @@ export function searchMessagesSemantic(
 
     // Brute-force q8 dot product scan over filtered vectors
     const MAX_PREVIEW = 400;
-    const best = new TopN<number>(limit);
+    const best = new TopN<string>(limit);
 
     for (const r of scan.iterate(params)) {
       const row = r as Record<string, unknown>;
@@ -962,21 +968,19 @@ export function searchMessagesSemantic(
       const dotRaw = dotProductQ8(queryQ8, storedQ8);
       const approxCosine = (dotRaw * queryScale * storedScale) / (queryNorm * storedNorm);
 
-      best.add(row.vector_rowid as number, approxCosine);
+      best.add(row.message_id as string, approxCosine);
     }
 
     const detail = db().prepare(
       `SELECT m.message_id, m.session_id, m.message_seq, m.project_id, m.created_at, m.message_role,
               SUBSTR(m.message_text, 1, ${MAX_PREVIEW + 1}) as message_preview_raw
-       FROM message_vectors mv
-       JOIN messages m ON m.message_id = mv.message_id
-       WHERE mv.rowid = ?`,
+       FROM messages m
+       WHERE m.message_id = ?`,
     );
-    // A row deleted between the two reads has no detail; leave it out.
-    const topN = best.ranked().flatMap(({ item, score }) => {
-      const row = detail.get([item]) as Record<string, unknown> | undefined;
-      return row ? [{ row, score }] : [];
-    });
+    const topN = best.ranked().map(({ item, score }) => ({
+      row: detail.get([item]) as Record<string, unknown>,
+      score,
+    }));
 
     return topN.map(({ row, score }) => {
       const raw = row.message_preview_raw as string;
@@ -996,6 +1000,8 @@ export function searchMessagesSemantic(
     });
   } catch {
     return [];
+  } finally {
+    if (snapshotOpen) db().exec('RELEASE semantic_scan');
   }
 }
 

@@ -14,7 +14,11 @@ export class TopN<T> {
   /** Score of the current Nth item; a later item must beat it to enter. */
   private floor = -Infinity;
 
-  constructor(private readonly n: number) {}
+  private readonly n: number;
+
+  constructor(n: number) {
+    this.n = Math.max(0, Math.trunc(n) || 0); // as `slice(0, n)` reads n ≥ 0
+  }
 
   add(item: T, score: number): void {
     // An unfilled list takes every score; `floor` applies only once N are held.
@@ -32,7 +36,7 @@ export class TopN<T> {
     // Array sort is stable, and kept items precede later arrivals, so ties
     // stay in stream order.
     this.kept.sort((a, b) => b.score - a.score);
-    if (this.kept.length > this.n) this.kept.length = Math.max(this.n, 0);
+    if (this.kept.length > this.n) this.kept.length = this.n;
     if (this.n > 0 && this.kept.length === this.n) this.floor = this.kept[this.n - 1]!.score;
   }
 }
