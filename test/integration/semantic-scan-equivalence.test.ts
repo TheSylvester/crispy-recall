@@ -141,6 +141,26 @@ describe('streamed semantic scan', () => {
     expect(searchMessagesSemantic(q, 2, 0.5, { limit: 20 })).toEqual([]);
   });
 
+  it('returns no rows, and does not throw, when SQLite rolls back by itself', () => {
+    const d = getDb(dbPath());
+    const q = new Int8Array(768).fill(3);
+    const prepare = d.prepare.bind(d);
+    let calls = 0;
+    const spy = vi.spyOn(d, 'prepare').mockImplementation((sql) => {
+      if (++calls === 2) {
+        d.exec('ROLLBACK');
+        throw new Error('out of memory');
+      }
+      return prepare(sql);
+    });
+    try {
+      expect(searchMessagesSemantic(q, 2, 0.5, { limit: 20 })).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(searchMessagesSemantic(q, 2, 0.5, { limit: 20 })).toEqual(reference(q, 20, '', [], false));
+  });
+
   it('reports the same coverage as the joined statistics', () => {
     const d = getDb(dbPath());
     expect(getEmbedCoverage()).toBeLessThan(1);

@@ -1001,7 +1001,11 @@ export function searchMessagesSemantic(
   } catch {
     return [];
   } finally {
-    if (snapshotOpen) db().exec('RELEASE semantic_scan');
+    if (snapshotOpen) {
+      // SQLite rolls back by itself on out-of-memory or I/O errors and drops
+      // the savepoint; the caller must still get the empty-result fallback.
+      try { db().exec('RELEASE semantic_scan'); } catch { /* already gone */ }
+    }
   }
 }
 
