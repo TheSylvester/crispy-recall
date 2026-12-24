@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2 — 2026-12-24
+
+- Searches are faster and use far less memory, most of all with `--all`: the
+  semantic scan no longer loads text and metadata for every message. On a
+  742,000-message index, `--all` went from about 12 s to about 5 s. Results
+  are unchanged.
+
 ## 0.5.1 — 2026-12-23
 
 - Transcripts over 512 MB now ingest. The readers parse one line at a time and
