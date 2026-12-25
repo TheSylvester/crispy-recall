@@ -2,7 +2,7 @@
  * The hub compares the prefix of an append without a read of the whole mirror
  * (hub/prefix-state.ts). The digest must be the one of the bytes on the disk.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync,
 } from 'node:fs';
@@ -30,18 +30,17 @@ vi.mock('../../src/hub/hash.js', async (original) => {
   };
   return { ...hash, feedPrefix };
 });
-/** What happens in the append of the hub when its bytes are written. */
-const written = vi.hoisted(() => ({ run() {} }));
-/** The clock of the file system stands still. */
-const oneTick = vi.hoisted(() => ({ on: false }));
+/** Faults and accidents of the disk. `fsync` runs when the hub has written its bytes. */
+const disk = vi.hoisted(() => ({ fsync() {}, stat(_file: unknown) {}, fstat() {}, clockStands: false }));
 vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>();
-  const statSync = (...args: Parameters<typeof fs.statSync>) => {
-    const st = fs.statSync(...args);
-    if (oneTick.on && typeof st?.ctimeMs === 'bigint') Object.assign(st, { ctimeNs: 0n });
-    return st;
+  const oneTick = <T>(st: T): T => (disk.clockStands && st && typeof (st as { ctimeNs?: unknown }).ctimeNs === 'bigint' ? Object.assign(st, { ctimeNs: 0n }) : st);
+  return {
+    ...fs,
+    statSync: (...args: Parameters<typeof fs.statSync>) => { disk.stat(args[0]); return oneTick(fs.statSync(...args)); },
+    fstatSync: (...args: Parameters<typeof fs.fstatSync>) => { disk.fstat(); return oneTick(fs.fstatSync(...args)); },
+    fsyncSync: () => disk.fsync(),
   };
-  return { ...fs, statSync, fsyncSync: () => written.run() };
 });
 vi.mock('../../src/log.js', () => ({ log() {} }));
 
@@ -201,7 +200,7 @@ describe('the mirror is read again', () => {
   it('after an append that failed when the bytes were written', () => {
     const m = mirror();
     m.push('one\n');
-    vi.spyOn(written, 'run').mockImplementationOnce(() => { throw new Error('EIO'); });
+    vi.spyOn(disk, 'fsync').mockImplementationOnce(() => { throw new Error('EIO'); });
     expect(() => m.push('two\n')).toThrow('EIO');
     expect(m.size()).toBe(8);
     m.expectReads(1);
@@ -210,7 +209,7 @@ describe('the mirror is read again', () => {
   it('after an append whose file somebody else changed at the same time', () => {
     const m = mirror();
     m.push('one\n');
-    vi.spyOn(written, 'run').mockImplementationOnce(() => appendFileSync(m.abs, 'three\n'));
+    vi.spyOn(disk, 'fsync').mockImplementationOnce(() => appendFileSync(m.abs, 'three\n'));
     expect(m.push('two\n').ok).toBe(true);
     m.expectReads(1);
   });
@@ -228,13 +227,13 @@ describe('the mirror is read again', () => {
   it('after another file of the same size, also when the clock did not go on', () => {
     const m = mirror();
     writeFileSync(m.abs, 'abc\n');
-    oneTick.on = true;
+    disk.clockStands = true;
     try {
       m.expectReads(1);
       m.expectReads(0);
       changes['another file of the same size']!(m.abs);
       m.expectReads(1);
-    } finally { oneTick.on = false; }
+    } finally { disk.clockStands = false; }
   });
 
   it('when it changed during the read', () => {
@@ -309,40 +308,80 @@ it('random histories: the digest is always the one of the bytes on the disk', ()
   expect(reads.length / checks).toBeLessThan(0.5);
 }, 300_000);
 
-it('the daemon accepts the right prefix without a read of the mirror, and refuses a wrong one', async () => {
-  const token = issueHubToken('sat');
-  const h = await startHubServer({ bind: '127.0.0.1', port: 0, sweepMs: null, startupSweep: false, scanLookMs: null, spawnEmbed() {} });
-  try {
+describe('the daemon', () => {
+  let h: Awaited<ReturnType<typeof startHubServer>>;
+  let token: string;
+  beforeAll(async () => {
+    token = issueHubToken('sat');
+    h = await startHubServer({ bind: '127.0.0.1', port: 0, sweepMs: null, startupSweep: false, scanLookMs: null, spawnEmbed() {} });
+  });
+  afterAll(() => h.stop());
+  afterEach(() => { disk.clockStands = false; });
+
+  /** A transcript on the satellite, and its pushes: the status, and `!` for a refused prefix. */
+  function satellite() {
     const sid = randomUUID();
     const rel = `projects/-w/${sid}.jsonl`;
-    const abs = mirrorFilePath('sat', 'claude', rel);
-    const line = (n: number): string => claudeEntry(sid, n, `line ${n}`);
-    const put = async (offset: number, body: string, meta: Parameters<typeof metaHeader>[0]) => (await req(`http://127.0.0.1:${h.port}`, {
-      method: 'PUT', path: appendPath('claude', rel, offset), headers: authHeaders(token, { 'x-recall-meta': metaHeader({ final: true, ...meta }) }), body,
-    }));
+    const put = async (offset: number, body: string, meta: Parameters<typeof metaHeader>[0] = {}): Promise<string> => {
+      const headers = authHeaders(token, { 'x-recall-meta': metaHeader({ final: true, ...meta }) });
+      const r = await req(`http://127.0.0.1:${h.port}`, { method: 'PUT', path: appendPath('claude', rel, offset), headers, body });
+      return `${r.status}${r.json().prefixMismatch ? '!' : ''}`;
+    };
+    return { abs: mirrorFilePath('sat', 'claude', rel), line: (n: number) => claudeEntry(sid, n, `line ${n}`), put };
+  }
+
+  it('accepts the right prefix without a read of the mirror, and refuses a wrong one', async () => {
+    const { abs, line, put } = satellite();
     let sent = '';
     for (let n = 0; n < 3; n++) {
-      const body = line(n);
-      expect((await put(sent.length, body, n > 0 ? { prefix: sha(sent) } : {})).status).toBe(200);
-      sent += body;
+      expect(await put(sent.length, line(n), n > 0 ? { prefix: sha(sent) } : {})).toBe('200');
+      sent += line(n);
     }
     expect(reads).toEqual([]);
 
-    const refused = await put(sent.length, line(3), { prefix: sha(sent.replace('line 1', 'line 9')) });
-    expect([refused.status, refused.json()]).toEqual([409, { size: sent.length, prefixMismatch: true }]);
+    expect(await put(sent.length, line(3), { prefix: sha(sent.replace('line 1', 'line 9')) })).toBe('409!');
+    expect(await put(sent.length + 1, line(3), { prefix: sha(sent) })).toBe('409');
     expect(readFileSync(abs, 'utf8')).toBe(sent);
 
     wait();
     writeFileSync(abs, sent.replace('line 1', 'line 9'));
-    expect((await put(sent.length, line(3), { prefix: sha(sent) })).status).toBe(409);
+    expect(await put(sent.length, line(3), { prefix: sha(sent) })).toBe('409!');
     expect(reads).toEqual([abs]);
+  });
 
-    // A rewritten transcript that is not complete: its bytes count, not those of the mirror.
-    const other = readFileSync(abs, 'utf8').replaceAll('line', 'LINE');
-    expect((await put(0, other, { reset: true, final: false })).status).toBe(200);
-    expect((await put(other.length, line(3), { prefix: sha(readFileSync(abs)) })).status).toBe(409);
-    expect((await put(other.length, line(3), { prefix: sha(other) })).status).toBe(200);
-    expect(readFileSync(abs, 'utf8')).toBe(other + line(3));
-    expect(reads).toEqual([abs]);
-  } finally { await h.stop(); }
+  it('compares the bytes of a rewritten transcript that is not complete, not those of the mirror', async () => {
+    const { abs, line, put } = satellite();
+    const old = line(0);
+    const other = old.replaceAll('line', 'LINE');
+    await put(0, old);
+    expect(await put(0, other, { reset: true, final: false })).toBe('200');
+    expect(await put(old.length, line(1), { prefix: sha(old) })).toBe('409!');
+    expect(await put(old.length, line(1), { prefix: sha(other) })).toBe('200');
+    expect(readFileSync(abs, 'utf8')).toBe(other + line(1));
+    expect(reads).toEqual([]);
+  });
+
+  it.each(['fsync', 'fstat'] as const)('forgets a rewritten transcript when it begins again, also when %s fails and the clock stands', async (call) => {
+    const { abs, line, put } = satellite();
+    const one = line(1);
+    const two = one.replaceAll('1', '2');
+    disk.clockStands = true;
+    expect(await put(0, one, { reset: true, final: false })).toBe('200');
+    const fault = vi.spyOn(disk, call).mockImplementation(() => { throw new Error('EIO'); });
+    expect(await put(0, two, { reset: true, final: false })).toBe(call === 'fsync' ? '500' : '200');
+    fault.mockRestore();
+    expect(readFileSync(appendTarget(abs), 'utf8')).toBe(two);
+    expect(await put(one.length, line(3), { prefix: sha(one) })).toBe('409!');
+    expect(await put(one.length, line(3), { prefix: sha(two) })).toBe('200');
+  });
+
+  it('writes nothing when it cannot learn the size of the mirror', async () => {
+    const { abs, line, put } = satellite();
+    await put(0, line(0));
+    const fault = vi.spyOn(disk, 'stat').mockImplementation(file => { if (file === abs) throw new Error('EIO'); });
+    expect(await put(0, line(1))).toBe('500');
+    expect(await put(line(0).length, line(1), { prefix: sha(line(1)) })).toBe('500');
+    fault.mockRestore();
+    expect(readFileSync(abs, 'utf8')).toBe(line(0));
+  });
 });

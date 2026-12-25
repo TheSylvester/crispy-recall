@@ -142,6 +142,8 @@ export interface AppendFail {
   status: 400 | 409;
   size?: number;
   reason: string;
+  /** `samePrefix` said no. */
+  prefixMismatch?: true;
 }
 
 /** The file that takes the next bytes: a rewritten transcript is collected
@@ -157,13 +159,17 @@ export interface AppendOptions {
   /** These are the last bytes the satellite has now. */
   final: boolean;
   now: Date;
+  /** Before bytes land behind others: are those, `[0, offset)` of `file`, the
+   *  ones the satellite goes on from? */
+  samePrefix?: (file: string) => boolean;
   /** Runs before a complete rewritten transcript takes the mirror's place. */
   beforeSwap: (newFile: string) => void;
 }
 
 /**
  * Append semantics (§2.3), to be called INSIDE `withFileLock(abs)`: offset must
- * equal the current size (else 409 `{size}`); open `a`, write the whole body,
+ * equal the current size (else 409 `{size}`), and the bytes before it must be
+ * the satellite's (else 409 with `prefixMismatch`); open `a`, write the whole body,
  * fsync, stat again. A reset requires offset 0 and begins a new file; with the
  * last bytes the old mirror is kept aside and the new file takes its place.
  */
@@ -175,9 +181,11 @@ export function appendMirrorBytes(abs: string, body: Buffer, opts: AppendOptions
     writeFileSync(incoming, '');
   }
   const target = appendTarget(abs);
-  let current = 0;
-  try { current = statSync(target).size; } catch { current = 0; }
+  const current = statSync(target, { throwIfNoEntry: false })?.size ?? 0;
   if (opts.offset !== current) return { ok: false, status: 409, size: current, reason: 'offset mismatch' };
+  if (current > 0 && opts.samePrefix?.(target) === false) {
+    return { ok: false, status: 409, size: current, prefixMismatch: true, reason: 'prefix mismatch' };
+  }
 
   const fd = openSync(target, 'a');
   let before: string | null;

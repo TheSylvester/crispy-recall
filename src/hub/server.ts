@@ -21,7 +21,7 @@ import { binDir, dbPath } from '../paths.js';
 import { isScanDue } from '../recall/background-scan.js';
 import { getBinaryPath, getModelPath } from '../recall/embedder.js';
 import { mergeMirrorMeta, readMirrorMeta } from '../recall/mirror-meta.js';
-import { markReset } from '../recall/mirror-reset.js';
+import { incomingPath, markReset } from '../recall/mirror-reset.js';
 import type { ScanResult } from '../recall/mtime-scan.js';
 import { ResumePoints } from '../recall/resume-point.js';
 import {
@@ -30,7 +30,6 @@ import {
 import { hashFilePrefix, headWindow, HEX64_RE } from './hash.js';
 import {
   appendMirrorBytes, appendTarget, resolveMirrorPath, withFileLock, writeSidecar,
-  type AppendFail, type AppendOk,
 } from './mirror.js';
 import { PrefixStates } from './prefix-state.js';
 import {
@@ -156,9 +155,6 @@ export interface HubHandle {
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-
-/** `appendMirrorBytes`'s result, plus the hub-side prefix rejection (D1). */
-type AppendOutcome = AppendOk | (AppendFail & { prefixMismatch?: true });
 
 function sendJson(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void {
   const text = JSON.stringify(body);
@@ -380,25 +376,20 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
     }
 
     const { abs, rel } = resolved;
-    const result = await withFileLock(abs, (): AppendOutcome => {
+    const result = await withFileLock(abs, () => {
       const nowDate = new Date(now());
-      // D1: before ANY bytes land, prove the mirror's `[0, offset)` is the
-      // same prefix the satellite is resuming from. Only when the sizes
-      // already agree — a size disagreement is the existing 409 `{size}`
-      // recovery, and the satellite re-offers the file with a new offset.
-      const target = appendTarget(abs);
-      if (meta.prefix !== undefined && !meta.reset && offset > 0) {
-        let current = -1;
-        try { current = statSync(target).size; } catch { current = -1; }
-        if (current === offset) {
-          const mine = prefixStates.digest(target, offset);
-          if (mine !== meta.prefix && (mine !== null || target !== abs)) {
-            return { ok: false, status: 409, size: current, prefixMismatch: true, reason: 'prefix mismatch' };
-          }
-        }
-      }
+      // D1: an old client sends no prefix. A mirror that cannot be read goes on
+      // unproved, an unfinished rewritten transcript does not.
+      const samePrefix = (file: string): boolean => {
+        if (meta.prefix === undefined) return true;
+        const mine = prefixStates.digest(file, offset);
+        return mine === meta.prefix || (mine === null && file === abs);
+      };
+      // A reset writes this file anew, perhaps with the same size in the same
+      // tick of the clock, and can fail after that.
+      if (meta.reset) prefixStates.take(incomingPath(abs));
       const r = appendMirrorBytes(abs, body.buf, {
-        offset, reset: !!meta.reset, final: !!meta.final, now: nowDate,
+        offset, reset: !!meta.reset, final: !!meta.final, now: nowDate, samePrefix,
         beforeSwap: (newFile) => markReset(getDb(dbPath()), abs, newFile),
       });
       if (r.ok && r.written) {
