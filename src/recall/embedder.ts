@@ -173,8 +173,6 @@ let binaryDownloadPromise: Promise<string> | null = null;
 
 let serverProcess: ChildProcess | null = null;
 let activeSocketPath: string | null = null;
-/** Context size of the running server. */
-let serverContext = 0;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let serverStartPromise: Promise<string> | null = null;
 let serverCooldownUntil = 0;
@@ -851,10 +849,11 @@ async function waitForHealth(socketPath: string, child: ChildProcess): Promise<v
 const MAX_CONTEXT = 8192;
 
 /**
- * Context for `tokens`: buffers of the full size cost half of each model start,
- * 500 MB of memory and 1 GB on the card. The vectors are the same bytes in every
- * size that holds the text; that was compared on Linux, so other systems keep
- * the full size until it is compared there.
+ * Context of a one-shot child for `tokens`: buffers of the full size cost half of
+ * each start, 500 MB of memory and 1 GB on the card. The vectors are the same
+ * bytes in every size that holds the text; that was compared on Linux, so other
+ * systems keep the full size until it is compared there. A server keeps the full
+ * size too: it does not know the texts that come later.
  */
 export function contextFor(tokens: number): number {
   if (platform() !== 'linux') return MAX_CONTEXT;
@@ -873,7 +872,7 @@ const maxTokens = (text: string) => text.length + 2;
 const contextArgs = (size: number) => ['-c', '-b', '-ub'].flatMap(flag => [flag, String(size)]);
 
 /** Start the llama-server process and wait for it to become healthy. */
-async function startServer(context: number): Promise<string> {
+async function startServer(): Promise<string> {
   const modelPath = await ensureModel();
   const serverBin = getServerBinaryPath();
   if (!existsSync(serverBin)) {
@@ -901,7 +900,7 @@ async function startServer(context: number): Promise<string> {
     '-m', modelPath,
     '--embeddings',
     '--host', socket,
-    ...contextArgs(context),
+    ...contextArgs(MAX_CONTEXT),
     // Flash Attention: the attention compute buffer is otherwise O(n²) in the
     // 8192-token batch (~3.7 GB on GPU), which OOMs cards <6 GB and forces CPU.
     // -fa makes it O(n) (~0.8 GB → ~2.9 GB total), so 4 GB cards run on GPU,
@@ -945,7 +944,6 @@ async function startServer(context: number): Promise<string> {
   });
 
   serverProcess = child;
-  serverContext = context;
   activeSocketPath = socket;
 
   // Write PID file for stale cleanup
@@ -1027,26 +1025,21 @@ function clearIdleTimer(): void {
 }
 
 /**
- * Ensure a server with at least this context is running and return its socket path.
+ * Ensure the server is running and return its socket path.
  * Mutex via serverStartPromise prevents concurrent startup races from
  * Promise.all in catchup-manager.
  */
-async function ensureServer(context: number): Promise<string> {
+async function ensureServer(): Promise<string> {
   // Already running — clear idle timer since a request is coming
   if (activeSocketPath && serverProcess) {
-    if (serverContext >= context) {
-      clearIdleTimer();
-      return activeSocketPath;
-    }
-    // Too small. Go to the full size at once: one run restarts it only once.
-    await killServer();
-    context = MAX_CONTEXT;
+    clearIdleTimer();
+    return activeSocketPath;
   }
 
   // Another call is already starting the server — wait for it
   if (serverStartPromise) return serverStartPromise;
 
-  serverStartPromise = startServer(context);
+  serverStartPromise = startServer();
   try {
     return await serverStartPromise;
   } finally {
@@ -1063,7 +1056,7 @@ async function retryServer(): Promise<string> {
   if (serverRetryPromise) return serverRetryPromise;
   serverRetryPromise = (async () => {
     await killServer();
-    return ensureServer(MAX_CONTEXT);
+    return ensureServer();
   })();
   try {
     return await serverRetryPromise;
@@ -1162,7 +1155,12 @@ const ONE_SHOT_PER_TEXT_MS = 30_000;
  * Embed texts with a one-shot child whose context holds all of them: they stay
  * in one batch, which decides the last digits of the vectors. A sized child that
  * fails is repeated at the full size, because the caller answers a failure with
- * a shorter text. One that ran into its time limit is not.
+ * a shorter text. One that ran into the time limit is not.
+ *
+ * `opts.timeoutMs` bounds the total runtime (model load + compute, the repeat
+ * included), so that a wedged child can never hold the embed lock or the query
+ * leadership forever. The default is generous and grows with the batch: a full
+ * batch on a slow CPU is legitimately slow.
  */
 async function embedViaProcess(
   texts: string[],
@@ -1170,29 +1168,31 @@ async function embedViaProcess(
   opts?: { timeoutMs?: number },
 ): Promise<Float32Array[]> {
   const context = contextFor(texts.reduce((sum, text) => sum + maxTokens(text), 0));
+  const end = Date.now() + (opts?.timeoutMs ?? ONE_SHOT_BASE_MS + ONE_SHOT_PER_TEXT_MS * texts.length);
   try {
-    return await runOneShot(texts, modelPath, context, opts);
+    return await runOneShot(texts, modelPath, context, end);
   } catch (err) {
-    const { killed, signal, message } = err as { killed?: boolean; signal?: string | null; message?: string };
-    if (context === MAX_CONTEXT || killed || signal) throw err;
-    log({ source: 'recall-catchup', level: 'warn', summary: `llama-embedding failed with context ${context}, repeating at ${MAX_CONTEXT}: ${message}` });
-    return runOneShot(texts, modelPath, MAX_CONTEXT, opts);
+    if (context === MAX_CONTEXT || (err as ChildFailure).signal || Date.now() >= end) throw err;
+    log({ source: 'recall-catchup', level: 'warn', summary: `Repeating at context ${MAX_CONTEXT} after ${context}: ${(err as Error).message}` });
+    return runOneShot(texts, modelPath, MAX_CONTEXT, end);
   }
 }
 
-/**
- * Embed texts by spawning a fresh llama-embedding process.
- *
- * `opts.timeoutMs` bounds the child's total runtime (model load + compute), so
- * that a wedged child can never hold the embed lock or the query leadership
- * forever. The default is generous and grows with the batch: a full batch on a
- * slow CPU is legitimately slow.
- */
+/** Without Node's own message: that holds the command line, and so the texts. */
+class ChildFailure extends Error {
+  readonly signal: string | undefined;
+  constructor(err: { code?: unknown; signal?: string | null; stderr?: string }) {
+    super(`llama-embedding failed (${err.signal ?? `exit ${err.code}`}): ${err.stderr?.trim().slice(-300) ?? ''}`);
+    this.signal = err.signal ?? undefined;
+  }
+}
+
 async function runOneShot(
   texts: string[],
   modelPath: string,
   context: number,
-  opts?: { timeoutMs?: number },
+  /** When it is killed. */
+  end: number,
 ): Promise<Float32Array[]> {
   if (!binaryPath) throw new Error('llama-embedding binary not available');
 
@@ -1256,9 +1256,9 @@ async function runOneShot(
       // per batch, at the end of every turn. Server mode is off on Windows, so
       // this one-shot path runs for every embed there.
       windowsHide: true,
-      timeout: opts?.timeoutMs ?? ONE_SHOT_BASE_MS + ONE_SHOT_PER_TEXT_MS * texts.length,
+      timeout: Math.max(1, end - Date.now()),
       killSignal: 'SIGKILL',
-    });
+    }).catch((err) => { throw new ChildFailure(err); });
 
     if (stderr) {
       log({
@@ -1375,7 +1375,7 @@ async function embedBatchInner(texts: string[]): Promise<Float32Array[]> {
 
   // Server path: try server, retry once (with mutex), then fall back to one-shot
   try {
-    const socketPath = await ensureServer(contextFor(Math.max(...texts.map(maxTokens))));
+    const socketPath = await ensureServer();
     activeServerRequests++;
     try {
       const result = await embedViaHttp(socketPath, texts);

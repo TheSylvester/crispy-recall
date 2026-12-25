@@ -28,8 +28,14 @@ beforeEach(() => {
 afterEach(() => { restore(); rmSync(home, { recursive: true, force: true }); });
 
 it('bounds every one-shot child, a longer batch more generously', async () => {
+  // The limit counts from the call, so a little of it is gone at the start.
+  const expectLimit = (ms: number) => {
+    expect(calls.at(-1)!.killSignal).toBe('SIGKILL');
+    expect(calls.at(-1)!.timeout).toBeLessThanOrEqual(ms);
+    expect(calls.at(-1)!.timeout).toBeGreaterThan(ms - 2_000);
+  };
   await embedBatch(['one', 'two']);
-  expect(calls.at(-1)).toMatchObject({ timeout: 660_000, killSignal: 'SIGKILL' });
+  expectLimit(660_000);
   await embedBatchOneShot(['one', 'two'], { timeoutMs: 5_000 });
-  expect(calls.at(-1)).toMatchObject({ timeout: 5_000, killSignal: 'SIGKILL' });
+  expectLimit(5_000);
 });
