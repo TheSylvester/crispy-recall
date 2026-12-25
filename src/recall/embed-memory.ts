@@ -25,16 +25,19 @@ const GB = 1024 ** 3;
 const MODEL_BYTES = 0.65 * GB;
 const BYTES_PER_SQUARE_TOKEN = 62;
 /** Stays free for everybody else: a bit more than the 15% at which our earlyoom ends processes. */
-const reserveBytes = () => Math.min(2.2 * GB, 0.16 * totalmem());
+const reserveBytes = () => 0.16 * totalmem();
 
 /** Free memory that must be there before `tokens` are embedded at once. */
 export function memoryFor(tokens: number): number {
   return reserveBytes() + MODEL_BYTES + BYTES_PER_SQUARE_TOKEN * Math.min(tokens, MAX_CONTEXT) ** 2;
 }
 
+/** True where the memory decides. Each batch then needs its own look at it. */
+export const isMemoryGuarded = (): boolean => platform() === 'linux' && !usesGpu();
+
 /** How many tokens may be embedded at once now. */
 export function tokenBudget(): number {
-  if (platform() !== 'linux' || usesGpu()) return Infinity;
+  if (!isMemoryGuarded()) return Infinity;
   const free = availableMemory();
   if (memoryFor(MAX_CONTEXT) <= free) return Infinity;
   return Math.floor(Math.sqrt(Math.max(0, free - reserveBytes() - MODEL_BYTES) / BYTES_PER_SQUARE_TOKEN));

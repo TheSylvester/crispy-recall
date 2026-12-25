@@ -67,7 +67,7 @@ describe.skipIf(process.platform === 'win32')('embed-pending progress', () => {
     getDb(dbPath()).run("DELETE FROM embed_queue WHERE message_id = 'unqueued'");
     const low = join(home, 'low.cjs'), calls = join(home, 'calls');
     // Little memory for the first three seconds; note what each model start gets.
-    writeFileSync(low, "const os=require('node:os'),t=Date.now();os.totalmem=()=>16*1024**3;os.freemem=()=>(Date.now()-t<3000?3:8)*1024**3;");
+    writeFileSync(low, "const os=require('node:os'),t=Date.now();os.totalmem=()=>16*1024**3;os.freemem=()=>(Date.now()-t<3000?3.4:8)*1024**3;");
     const note = `fs.appendFileSync(${JSON.stringify(calls)},String(process.argv.join(' ').length>5000?'long ':'short '));`;
     const result = run(false, how.sessionId, { preload: low, eachEmbed: note, bundle: how.bundle });
     expect(result.error).toBeUndefined(); expect(result.status, result.stderr).toBe(0);
@@ -94,6 +94,18 @@ const st=globalThis.setTimeout;globalThis.setTimeout=(f,ms,...a)=>ms===5000?(fs.
     expect(readFileSync(naps, 'utf8')).toHaveLength(120);
     expect(vectorIds()).toEqual([]);
     expect(existsSync(join(home, 'run/embed.lock'))).toBe(false);
+  }, 15_000);
+  it.runIf(process.platform === 'linux')('looks at the memory again before each batch of a backfill', () => {
+    seed('long '.repeat(3000));
+    for (let i = 0; i < 80; i++) getDb(dbPath()).run('INSERT INTO messages (message_id, session_id, message_seq, message_text, created_at) VALUES (?, ?, 0, ?, 2)', [`m${i}`, `s${i}`, 'short text '.repeat(8)]);
+    const low = join(home, 'low.cjs'), first = join(home, 'first'), long = join(home, 'long');
+    // Enough memory until the first model start, then too little for three seconds.
+    writeFileSync(low, `const os=require('node:os'),fs=require('node:fs');os.totalmem=()=>16*1024**3;os.freemem=()=>{let t=0;try{t=fs.statSync(${JSON.stringify(first)}).mtimeMs}catch{}return(Date.now()-t<3000?3.4:8)*1024**3};`);
+    const note = `if(!fs.existsSync(${JSON.stringify(first)}))fs.writeFileSync(${JSON.stringify(first)},'');if(process.argv.some(a=>a.includes('long long'))&&!fs.existsSync(${JSON.stringify(long)}))fs.writeFileSync(${JSON.stringify(long)},String(Date.now()-fs.statSync(${JSON.stringify(first)}).mtimeMs));`;
+    const result = run(false, undefined, { preload: low, eachEmbed: note, bundle: [join(DIST, 'recall.js'), 'backfill', '--auto-embed'] });
+    expect(result.error).toBeUndefined(); expect(result.status, result.stderr).toBe(0);
+    expect(Number(readFileSync(long, 'utf8'))).toBeGreaterThan(3000);
+    expect(vectorIds()).toHaveLength(81);
   }, 15_000);
   it('passes over long messages to the short ones behind them', () => {
     const insert = (id: string, text: string, at: number) => getDb(dbPath()).run('INSERT INTO messages (message_id, session_id, message_seq, message_text, created_at) VALUES (?, ?, 0, ?, ?)', [id, id, text, at]);

@@ -35,7 +35,7 @@ import {
   getEmbeddingGapStats,
 } from './message-store.js';
 import { getUnembeddedMessages } from './embed-queue.js';
-import { MemoryWait, canEmbedNow, nextEmbedBatch } from './embed-memory.js';
+import { MemoryWait, canEmbedNow, isMemoryGuarded, nextEmbedBatch } from './embed-memory.js';
 import { ingestSessionMessages, embedMessageBatch } from './message-ingest.js';
 import { ensureModel, ensureBinary } from './embedder.js';
 import { withEmbedLock } from './embed-tenure.js';
@@ -240,7 +240,7 @@ async function backfillUnderLock(memory: MemoryWait): Promise<boolean> {
   let waitedForMemory = false;
   while (!cancelRequested && !memoryPressure() && rounds++ < 10_000) {
     // Fetch 2 batches worth of messages, split into concurrent work
-    const { batch: allMessages, mustWait } = await nextEmbedBatch(CATCHUP_BATCH_SIZE * 2);
+    const { batch: allMessages, mustWait } = await nextEmbedBatch(isMemoryGuarded() ? CATCHUP_BATCH_SIZE : CATCHUP_BATCH_SIZE * 2);
     if (mustWait) {
       if (await memory.step()) continue;
       waitedForMemory = true;
