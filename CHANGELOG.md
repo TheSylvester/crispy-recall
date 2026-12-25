@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.10 — 2026-12-25
+
+- Hub: the check that a transcript goes on where the hub's copy ends no longer
+  reads the whole copy. The hub keeps the running SHA-256 of 500 transcripts in
+  memory and adds only the new bytes. In a replay of 1,845 real pushes every
+  digest was the same, and 55 GB of reads became none. On any doubt, once
+  a day and after a restart it reads the whole copy as before.
+- Hub: an append stops when the disk cannot tell the state of the copy, or when
+  something changed the copy during the check. Before, new bytes could then land
+  behind bytes they do not belong to. The satellite tries again.
+
 ## 0.5.9 — 2026-12-25
 
 - Hub: a push reads only the new bytes of its transcript, not the whole mirror.
