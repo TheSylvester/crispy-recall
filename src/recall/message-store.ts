@@ -188,35 +188,40 @@ export function insertMessages(
     // so the per-row `WHERE message_seq >= ?` probe this replaces made a
     // first-time or forced ingest of an N-row session O(N^2).
     const maxStoredSeq = new Map<string, number>();
+    // The rows that each session holds, id → message_seq. Kept equal to the
+    // table below, so that a row that is there already needs no statement.
+    const storedRows = new Map<string, Map<string, number>>();
     for (const [sid, ids] of sourceIds) {
       const stored = d.all('SELECT message_id, message_seq FROM messages WHERE session_id = ?', [sid]) as Array<{ message_id: string; message_seq: number }>;
       const max = stored.reduce((acc, r) => Math.max(acc, r.message_seq), -1);
       maxStoredSeq.set(sid, max);
+      storedRows.set(sid, new Map(stored.map(r => [r.message_id, r.message_seq])));
       // A rotated/truncated source cannot establish a replacement global order.
       // Keep the indexed prefix and append new rows rather than colliding with it.
       if (stored.some(r => !ids.has(r.message_id))) partialSessions.set(sid, max);
     }
+    const inAnySession = d.prepare('SELECT 1 FROM messages WHERE message_id = ?');
     for (const m of messages) {
       // Preserve legacy UUID anchors for the owning session. Forked transcripts
       // can repeat those UUIDs, so use a session-scoped fallback on collision.
       const scopedId = `session:${m.session_id}:${m.message_id}`;
-      const scoped = d.get('SELECT message_id FROM messages WHERE message_id = ? AND session_id = ?', [scopedId, m.session_id]);
-      const owner = d.get('SELECT session_id FROM messages WHERE message_id = ?', [m.message_id]) as { session_id: string } | undefined;
-      const id = scoped || (owner && owner.session_id !== m.session_id) ? scopedId : m.message_id;
-      const existing = d.get('SELECT message_seq FROM messages WHERE message_id = ? AND session_id = ?', [id, m.session_id]) as { message_seq: number } | undefined;
+      const stored = storedRows.get(m.session_id)!;
+      const ofOtherSession = () => !stored.has(m.message_id) && inAnySession.get([m.message_id]) !== undefined;
+      const id = stored.has(scopedId) || ofOtherSession() ? scopedId : m.message_id;
+      const existing = stored.get(id);
       // The first of two entries with one id counts, as for an insert.
       const corrects = correct && existing !== undefined && !seen.has(id)
         && d.get('SELECT 1 FROM messages WHERE message_id = ? AND message_text != ?', [id, m.message_text]) !== undefined;
       seen.add(id);
       let sequence = m.message_seq;
       if (partialSessions.has(m.session_id)) {
-        sequence = existing?.message_seq ?? partialSessions.get(m.session_id)! + 1;
+        sequence = existing ?? partialSessions.get(m.session_id)! + 1;
         partialSessions.set(m.session_id, Math.max(partialSessions.get(m.session_id)!, sequence));
       }
       // Equivalent to the old `EXISTS(seq >= sequence)` probe: a stored row at
       // or after this sequence exists iff the session's max reaches it.
-      const insertsPredecessor = !existing && sequence <= (maxStoredSeq.get(m.session_id) ?? -1);
-      if ((existing && existing.message_seq !== sequence) || insertsPredecessor || corrects) {
+      const insertsPredecessor = existing === undefined && sequence <= (maxStoredSeq.get(m.session_id) ?? -1);
+      if ((existing !== undefined && existing !== sequence) || insertsPredecessor || corrects) {
         // Renumber old filtered-basis rows on every reingest. Their adjacency
         // vectors are stale; invalidate the entire session atomically.
         if (!invalidatedSessions.has(m.session_id)) {
@@ -230,7 +235,11 @@ export function insertMessages(
         }
       }
       maxStoredSeq.set(m.session_id, Math.max(maxStoredSeq.get(m.session_id) ?? -1, sequence));
-      inserted += (stmt.run([
+      if (existing !== undefined) {
+        stored.set(id, sequence);
+        continue;
+      }
+      const { changes } = stmt.run([
         id,
         m.session_id,
         sequence,
@@ -240,7 +249,9 @@ export function insertMessages(
         m.message_role,
         m.retrieval_class ?? 'hot',
         m.project_key ?? null,
-      ]) as { changes: number }).changes;
+      ]) as { changes: number };
+      if (changes) stored.set(id, sequence); // SQLite refuses a row without a time
+      inserted += changes;
     }
     for (const sid of invalidatedSessions) requeueSession(d, sid);
 
