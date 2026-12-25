@@ -100,6 +100,10 @@ function seed(): void {
     mk(AGENT_SESSION, 'agent-msg-0001', 0, 'subagent leaf exploring the flux capacitor internals'),
     mk(AGENT_SESSION, 'agent-msg-0002', 1, 'subagent leaf final answer about capacitor internals'),
     mk(AGENT_SESSION_2, 'agent-msg-0003', 0, 'another leaf with a shared id prefix'),
+    // The ends of a prefix range: a non-ASCII character after the prefix, and the
+    // next text after all that start with it.
+    mk('range-é🙂-1', 'range-msg-1', 0, 'the only one in the range'),
+    mk('range.', 'range-msg-2', 0, 'just behind the range'),
     // Literal-character session: %, _, hyphen, uppercase, descriptive ids.
     // hasXunderscore-1 is a LIKE-wildcard trap: under LIKE, pattern
     // "has_underscore-1" (or prefix "has_u%") would ALSO match it.
@@ -173,6 +177,14 @@ describe.skipIf(platform() === 'win32')('CLI opaque reads (built bundle)', () =>
     const r = runCli(['read', WEIRD_SESSION, 'has_u']);
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain('underscore id');
+  }, 60_000);
+
+  it('a prefix finds all that start with it, and nothing beside them', () => {
+    for (const ref of ['range-', 'range-é', 'range-é🙂']) expect(runCli(['read', ref]).stdout, ref).toContain('the only one in the range');
+    const both = runCli(['read', 'range']);
+    expect(both.status).toBe(1);
+    expect(both.stderr).toContain('range-é🙂-1');
+    expect(both.stderr).toContain('range.');
   }, 60_000);
 
   it('ambiguous session prefix exits nonzero and prints FULL candidate IDs', () => {

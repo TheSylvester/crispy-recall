@@ -206,8 +206,7 @@ export function insertMessages(
       // can repeat those UUIDs, so use a session-scoped fallback on collision.
       const scopedId = `session:${m.session_id}:${m.message_id}`;
       const stored = storedRows.get(m.session_id)!;
-      const ofOtherSession = () => !stored.has(m.message_id) && inAnySession.get([m.message_id]) !== undefined;
-      const id = stored.has(scopedId) || ofOtherSession() ? scopedId : m.message_id;
+      const id = stored.has(scopedId) || (!stored.has(m.message_id) && inAnySession.get([m.message_id])) ? scopedId : m.message_id;
       const existing = stored.get(id);
       // The first of two entries with one id counts, as for an insert.
       const corrects = correct && existing !== undefined && !seen.has(id)

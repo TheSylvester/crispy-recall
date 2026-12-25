@@ -444,6 +444,10 @@ function initDb() {
 /** Cap on candidate IDs printed for an ambiguous reference. */
 const AMBIGUITY_LIST_MAX = 20;
 
+/** Ends a prefix range: in SQLite's binary order exactly the texts that start
+ *  with t lie from t up to, not including, t + this. An index answers it. */
+const PREFIX_END = '\u{10FFFF}';
+
 /** How the user can force a search when a reference was misread as an ID. */
 function searchEscapeHint(): string {
   return `To search for these terms instead, run: recall search ${positional.join(' ')}`;
@@ -454,7 +458,7 @@ function searchEscapeHint(): string {
  * exact alias (e.g. a hook agent_id recorded for a canonical Codex child),
  * then literal prefix over stored IDs and aliases. No character class is
  * assumed — `agent-*`, uppercase, `%`, `_`, and hyphens are all taken as-is
- * (prefix matching uses substr(), never LIKE, so no wildcard semantics leak).
+ * (a prefix is a range, never LIKE, so no wildcard semantics leak).
  * A reference that does not resolve is an ID error (exit 1) — it must never
  * silently become a semantic search.
  */
@@ -477,9 +481,9 @@ function resolveSessionRef(ref: string): string {
   const candidates = new Set<string>();
   const rows = d.all(
     `SELECT DISTINCT session_id FROM messages
-     WHERE substr(session_id, 1, ?) = ?
+     WHERE session_id >= ? AND session_id < ?
      ORDER BY session_id ASC LIMIT ${AMBIGUITY_LIST_MAX + 1}`,
-    [t.length, t],
+    [t, t + PREFIX_END],
   ) as { session_id: string }[];
   for (const r of rows) candidates.add(r.session_id);
   for (const canonical of lookupAliasPrefix(t)) candidates.add(canonical);
@@ -517,9 +521,9 @@ function lookupAliasPrefix(prefix: string): string[] {
   try {
     const rows = getDb(getDbPath()).all(
       `SELECT DISTINCT session_id FROM session_aliases
-       WHERE substr(alias_id, 1, ?) = ?
+       WHERE alias_id >= ? AND alias_id < ?
        ORDER BY session_id ASC LIMIT ${AMBIGUITY_LIST_MAX + 1}`,
-      [prefix.length, prefix],
+      [prefix, prefix + PREFIX_END],
     ) as { session_id: string }[];
     return rows.map((r) => r.session_id);
   } catch {
