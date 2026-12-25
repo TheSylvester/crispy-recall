@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.3 — 2026-12-25
 
 - Messages that wait for a vector are now kept in a queue. The background
   embedder no longer searches the whole index in each round: on a
