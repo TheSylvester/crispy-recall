@@ -1151,24 +1151,20 @@ async function embedViaHttp(socketPath: string, texts: string[]): Promise<Float3
 const ONE_SHOT_BASE_MS = 600_000;
 const ONE_SHOT_PER_TEXT_MS = 30_000;
 
+/** All texts of a child stay in one batch: that decides the last digits of the vectors. */
+const contextForAll = (texts: string[]) => contextFor(texts.reduce((sum, text) => sum + maxTokens(text), 0));
+
+/** Generous, and longer for more texts: a full batch on a slow CPU is legitimately slow. */
+const oneShotLimit = (texts: string[]) => ONE_SHOT_BASE_MS + ONE_SHOT_PER_TEXT_MS * texts.length;
+
 /**
- * Embed texts with a one-shot child whose context holds all of them: they stay
- * in one batch, which decides the last digits of the vectors. A sized child that
- * fails is repeated at the full size, because the caller answers a failure with
- * a shorter text. One that ran into the time limit is not.
- *
- * `opts.timeoutMs` bounds the total runtime (model load + compute, the repeat
- * included), so that a wedged child can never hold the embed lock or the query
- * leadership forever. The default is generous and grows with the batch: a full
- * batch on a slow CPU is legitimately slow.
+ * One-shot path of the ingest. A sized child that fails is repeated at the full
+ * size, because the ingest answers a failure with a shorter text. One that ran
+ * into the time limit is not; the limit counts for both together.
  */
-async function embedViaProcess(
-  texts: string[],
-  modelPath: string,
-  opts?: { timeoutMs?: number },
-): Promise<Float32Array[]> {
-  const context = contextFor(texts.reduce((sum, text) => sum + maxTokens(text), 0));
-  const end = Date.now() + (opts?.timeoutMs ?? ONE_SHOT_BASE_MS + ONE_SHOT_PER_TEXT_MS * texts.length);
+async function embedViaProcess(texts: string[], modelPath: string): Promise<Float32Array[]> {
+  const context = contextForAll(texts);
+  const end = Date.now() + oneShotLimit(texts);
   try {
     return await runOneShot(texts, modelPath, context, end);
   } catch (err) {
@@ -1187,11 +1183,11 @@ class ChildFailure extends Error {
   }
 }
 
+/** `end` is when the child is killed: a hanging one would hold the embed lock or the query leadership forever. */
 async function runOneShot(
   texts: string[],
   modelPath: string,
   context: number,
-  /** When it is killed. */
   end: number,
 ): Promise<Float32Array[]> {
   if (!binaryPath) throw new Error('llama-embedding binary not available');
@@ -1334,6 +1330,8 @@ export async function embedBatch(texts: string[]): Promise<Float32Array[]> {
  * self-terminates after printing its vectors, so nothing can outlive the
  * invocation.
  *
+ * A failure is not repeated: the caller has its keyword results and a deadline.
+ *
  * Serialized under the same in-process mutex as embedBatch. `opts.timeoutMs`
  * bounds the child (generous compute deadline; a GPU/CPU model load must not
  * be killed merely for taking longer than a coalescing window).
@@ -1349,7 +1347,7 @@ export async function embedBatchOneShot(
     }
     if (!binaryPath) throw new Error('llama-embedding binary not available');
     const modelPath = await ensureModel();
-    return embedViaProcess(texts, modelPath, opts);
+    return runOneShot(texts, modelPath, contextForAll(texts), Date.now() + (opts?.timeoutMs ?? oneShotLimit(texts)));
   });
 }
 

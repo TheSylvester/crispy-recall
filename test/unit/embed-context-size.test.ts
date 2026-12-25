@@ -22,11 +22,9 @@ const home = join(__dirname, '..');
 appendFileSync(join(home, 'starts'), basename(__filename) + ' ' + ['-c', '-b', '-ub'].map(arg).join(' ') + '\\n');
 const vector = Array(768).fill(1);
 if (basename(__filename) === 'llama-embedding') {
-  const small = Number(arg('-c')) < 8192;
   if (existsSync(join(home, 'fail-always'))) { console.error('cannot load the model'); process.exit(1); }
-  else if (small && existsSync(join(home, 'slow-fail'))) setTimeout(() => process.exit(1), 400);
   else if (existsSync(join(home, 'hang'))) setInterval(() => {}, 1000);
-  else if (existsSync(join(home, 'fail-below')) && small) process.exit(1);
+  else if (existsSync(join(home, 'fail-below')) && Number(arg('-c')) < 8192) process.exit(1);
   else console.log(JSON.stringify(arg('-p').split(arg('--embd-separator')).map(() => vector)));
 } else {
   require('node:http').createServer((req, res) => {
@@ -47,7 +45,7 @@ beforeAll(() => { // one folder for all: the embedder keeps the path of its prog
   for (const name of ['llama-embedding', 'llama-server']) writeFileSync(join(home, 'bin', name), FAKE, { mode: 0o755 });
   const fd = openSync(join(home, 'models/nomic-embed-text-v1.5.Q8_0.gguf'), 'w'); ftruncateSync(fd, 101_000_000); closeSync(fd);
 });
-beforeEach(() => { system.platform = 'linux'; for (const f of ['starts', 'hang', 'fail-below', 'slow-fail', 'fail-always']) rmSync(join(home, f), { force: true }); });
+beforeEach(() => { system.platform = 'linux'; for (const f of ['starts', 'hang', 'fail-below', 'fail-always']) rmSync(join(home, f), { force: true }); });
 afterEach(() => disposeEmbedder());
 afterAll(() => { restore(); rmSync(home, { recursive: true, force: true }); });
 
@@ -67,19 +65,15 @@ it.skipIf(process.platform === 'win32')('gives a one-shot child the sum of its t
   expect(starts()).toEqual([same('embedding', 512), same('embedding', 1024), same('embedding', 2048)]);
 });
 
-it.skipIf(process.platform === 'win32')('repeats a failed small child once at the full size, within one time limit', async () => {
+it.skipIf(process.platform === 'win32')('repeats a failed small child once at the full size for the ingest, never for a search', async () => {
   writeFileSync(join(home, 'fail-below'), '');
-  expect(await embedBatchOneShot(['x'])).toHaveLength(1);
+  expect(await embedBatch(['x'])).toHaveLength(1);
   expect(starts()).toEqual([same('embedding', 512), same('embedding', 8192)]);
-  writeFileSync(join(home, 'hang'), '');
-  await expect(embedBatchOneShot(['x'], { timeoutMs: 500 })).rejects.toThrow(/SIGKILL/);
+  await expect(embedBatchOneShot(['x'])).rejects.toThrow(/exit 1/);
   expect(starts()).toHaveLength(3);
-  // Fails after 400 ms, and the repeat hangs: it gets only what is left.
-  writeFileSync(join(home, 'slow-fail'), '');
-  const start = Date.now();
-  await expect(embedBatchOneShot(['x'], { timeoutMs: 1000 })).rejects.toThrow(/SIGKILL/);
-  expect(starts()).toHaveLength(5);
-  expect(Date.now() - start).toBeLessThan(1350);
+  writeFileSync(join(home, 'hang'), '');
+  rmSync(join(home, 'fail-below'));
+  await expect(embedBatchOneShot(['x'], { timeoutMs: 500 })).rejects.toThrow(/SIGKILL/);
 });
 
 it.skipIf(process.platform === 'win32')('keeps the texts out of logs and errors when a child fails', async () => {
@@ -87,7 +81,7 @@ it.skipIf(process.platform === 'win32')('keeps the texts out of logs and errors 
   const written: string[] = [];
   const spies = [vi.spyOn(process.stderr, 'write').mockImplementation((t) => { written.push(String(t)); return true; }),
     vi.spyOn(console, 'error').mockImplementation((...t) => { written.push(t.join(' ')); })];
-  const error = await embedBatchOneShot(['a private question']).catch((e: Error) => e) as Error;
+  const error = await embedBatch(['a private question']).catch((e: Error) => e) as Error;
   spies.forEach(s => s.mockRestore());
   expect(error.message).toBe('llama-embedding failed (exit 1): cannot load the model');
   expect(JSON.stringify([written, error, error.stack, String(error)])).not.toContain('private');
