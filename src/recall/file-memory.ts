@@ -45,8 +45,8 @@ export interface Written {
  * change of equal size a few milliseconds after the one before: the clock of the
  * file system is that coarse. The daily whole read is there for such a case.
  */
-export const stampOf = (st: BigIntStats): string => `${st.ino}:${st.size}:${st.ctimeNs}`;
-export const sizeOf = (stamp: string): number => Number(stamp.split(':')[1]);
+export const stampOf = (st: BigIntStats): string => `${st.dev}:${st.ino}:${st.size}:${st.ctimeNs}`;
+export const sizeOf = (stamp: string): number => Number(stamp.split(':')[2]);
 
 /** Never throws: an append or a read that succeeded must not fail for its stamp. */
 export function fileStamp(file: string | number): string | null {

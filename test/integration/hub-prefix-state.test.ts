@@ -31,14 +31,17 @@ vi.mock('../../src/hub/hash.js', async (original) => {
   return { ...hash, feedPrefix };
 });
 /** Faults and accidents of the disk. `fsync` runs when the hub has written its bytes. */
-const disk = vi.hoisted(() => ({ fsync() {}, stat(_file: unknown) {}, fstat() {}, clockStands: false }));
+const disk = vi.hoisted(() => ({ fsync() {}, stat(_file: unknown) {}, fstat() {}, clockStands: false, device: 0n }));
 vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>();
-  const oneTick = <T>(st: T): T => (disk.clockStands && st && typeof (st as { ctimeNs?: unknown }).ctimeNs === 'bigint' ? Object.assign(st, { ctimeNs: 0n }) : st);
+  const told = <T>(st: T): T => {
+    if (!st || typeof (st as { ctimeNs?: unknown }).ctimeNs !== 'bigint') return st;
+    return Object.assign(st, disk.clockStands ? { ctimeNs: 0n } : {}, disk.device ? { dev: disk.device } : {});
+  };
   return {
     ...fs,
-    statSync: (...args: Parameters<typeof fs.statSync>) => { disk.stat(args[0]); return oneTick(fs.statSync(...args)); },
-    fstatSync: (...args: Parameters<typeof fs.fstatSync>) => { disk.fstat(); return oneTick(fs.fstatSync(...args)); },
+    statSync: (...args: Parameters<typeof fs.statSync>) => { disk.stat(args[0]); return told(fs.statSync(...args)); },
+    fstatSync: (...args: Parameters<typeof fs.fstatSync>) => { disk.fstat(); return told(fs.fstatSync(...args)); },
     fsyncSync: () => disk.fsync(),
   };
 });
@@ -144,6 +147,13 @@ describe('the digest of a mirror', () => {
     m.expectReads(0);
   });
 
+  it('stays right when a rewritten transcript cannot take the place of the mirror', () => {
+    const m = mirror();
+    m.push('old\n');
+    expect(() => m.push('new\n', { reset: true, swap: () => { throw new Error('busy'); } })).toThrow('busy');
+    expect(m.digest()).toBe(sha('old\n'));
+  });
+
   it('is the one of the asked length, also when that is not the whole file', () => {
     const m = mirror();
     m.push('0123456789');
@@ -231,7 +241,11 @@ describe('the mirror is read again', () => {
       m.expectReads(0);
       changes['another file of the same size']!(m.abs);
       m.expectReads(1);
-    } finally { disk.clockStands = false; }
+      // On another device it can have the same inode.
+      writeFileSync(m.abs, 'def\n');
+      disk.device = 7n;
+      m.expectReads(1);
+    } finally { Object.assign(disk, { clockStands: false, device: 0n }); }
   });
 
   it('when it changed during the read', () => {
@@ -241,14 +255,6 @@ describe('the mirror is read again', () => {
     afterRead.run = () => writeFileSync(m.abs, 'two\n');
     try { m.digest(); } finally { afterRead.run = () => {}; }
     m.expectReads(1);
-  });
-
-  it('when a complete rewritten transcript could not take the place of the mirror', () => {
-    const m = mirror();
-    m.push('old\n');
-    expect(() => m.push('new\n', { reset: true, swap: () => { throw new Error('busy'); } })).toThrow('busy');
-    m.expectReads(0);
-    expect(readFileSync(m.abs, 'utf8')).toBe('old\n');
   });
 
   it('once a day, also when the hub appends all the time', () => {
