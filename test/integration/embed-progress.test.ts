@@ -20,10 +20,10 @@ beforeEach(() => {
 afterEach(() => { _resetDb(); restore(); rmSync(home, { recursive: true, force: true }); });
 /** Code for the fake embedder that runs in its first call only. */
 const once = (code?: string) => code ? `if(!fs.existsSync(${JSON.stringify(join(home, 'once'))})){fs.writeFileSync(${JSON.stringify(join(home, 'once'))},'');${code}}` : '';
-function run(fail: boolean, sessionId?: string, opts: { bundle?: string[]; preload?: string; duringEmbed?: string; scanPauseMs?: number } = {}) {
+function run(fail: boolean, sessionId?: string, opts: { bundle?: string[]; preload?: string; duringEmbed?: string; eachEmbed?: string; scanPauseMs?: number } = {}) {
   for (const name of ['llama-embedding', 'llama-server']) {
     const path = join(home, 'bin', name);
-    writeFileSync(path, `#!${process.execPath}\nconst fs=require('node:fs');\n${fail ? 'process.exit(1);' : ''}\n${once(opts.duringEmbed)}\nconst a=process.argv;let p=a[a.indexOf('-p')+1];if(a.includes('-f'))p=fs.readFileSync(a[a.indexOf('-f')+1],'utf8');\nprocess.stdout.write(JSON.stringify(p.split('<#sep#>').map(()=>Array.from({length:768},(_,i)=>i===0?1:0))));\n`);
+    writeFileSync(path, `#!${process.execPath}\nconst fs=require('node:fs');\n${fail ? 'process.exit(1);' : ''}\n${once(opts.duringEmbed)}\n${opts.eachEmbed ?? ''}\nconst a=process.argv;let p=a[a.indexOf('-p')+1];if(a.includes('-f'))p=fs.readFileSync(a[a.indexOf('-f')+1],'utf8');\nprocess.stdout.write(JSON.stringify(p.split('<#sep#>').map(()=>Array.from({length:768},(_,i)=>i===0?1:0))));\n`);
     chmodSync(path, 0o755);
   }
   pauseJob(getDb(dbPath()), 't2_scan', opts.scanPauseMs ?? 0);
@@ -55,6 +55,19 @@ describe.skipIf(process.platform === 'win32')('embed-pending progress', () => {
     expect(attended.error).toBeUndefined(); expect(attended.status, attended.stderr).toBe(0);
     expect(getDb(dbPath()).get("SELECT message_id FROM message_vectors WHERE message_id='seed'"), attended.stdout + attended.stderr).toBeTruthy();
   });
+  it.runIf(process.platform === 'linux')('lets a long text wait for memory without a failure, and embeds the short one at once', () => {
+    seed('long '.repeat(3000));
+    getDb(dbPath()).run("INSERT INTO messages (message_id, session_id, message_seq, message_text, created_at) VALUES ('short', 'other', 0, ?, 2)", ['short text '.repeat(8)]);
+    const low = join(home, 'low.cjs'), calls = join(home, 'calls');
+    // Little memory for the first three seconds; note what each model start gets.
+    writeFileSync(low, `const os=require('node:os'),t=Date.now();os.totalmem=()=>16*1024**3;os.freemem=()=>(Date.now()-t<3000?2.2:8)*1024**3;`);
+    const note = `fs.appendFileSync(${JSON.stringify(calls)},String(process.argv.join(' ').length>5000?'long ':'short '));`;
+    const result = run(false, undefined, { preload: low, eachEmbed: note });
+    expect(result.error).toBeUndefined(); expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(calls, 'utf8')).toBe('short long ');
+    expect(vectorIds()).toEqual(['seed', 'short']);
+    expect(existsSync(join(home, 'logs/embed-failure.json'))).toBe(false);
+  }, 15_000); // one wait step takes five seconds
   it('embeds legacy NUL text through real argv transport and exits', () => {
     seed('\0' + 'legacy text '.repeat(6) + '\0poison');
     const result = run(false);

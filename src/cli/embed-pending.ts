@@ -26,6 +26,7 @@ import { runDir } from "../paths.js";
 import { scanIfDue, scanRequested } from "../recall/background-scan.js";
 import { embedSessionMessages, embedMessageBatch } from "../recall/message-ingest.js";
 import { getUnembeddedMessages } from "../recall/embed-queue.js";
+import { MemoryWait, fittingNow } from "../recall/embed-memory.js";
 import { disposeEmbedder } from "../recall/embedder.js";
 import { releaseEmbedLock } from "../recall/embed-lock.js";
 import { withEmbedLock } from "../recall/embed-tenure.js";
@@ -36,17 +37,24 @@ const MAX_CONSECUTIVE_FAILURES = 3;
 /**
  * Embed what waits, newest first, until nothing does and no scan is due.
  * Returns false when it gave up instead: the embedder or the database keeps
- * failing.
+ * failing, or the free memory did not come back.
  */
 async function drain(): Promise<boolean> {
   let consecutiveFailures = 0;
   let rounds = 0;
+  const memory = new MemoryWait();
   while (consecutiveFailures < MAX_CONSECUTIVE_FAILURES && rounds++ < 10_000) {
     let idle = false;
+    let mustWait = false;
     try {
       const batch = getUnembeddedMessages(CATCHUP_BATCH_SIZE);
       idle = batch.length === 0;
-      if (!idle) consecutiveFailures = await embedMessageBatch(batch) === 0 ? consecutiveFailures + 1 : 0;
+      const now = await fittingNow(batch);
+      mustWait = !idle && now.length === 0;
+      if (now.length > 0) {
+        consecutiveFailures = await embedMessageBatch(now) === 0 ? consecutiveFailures + 1 : 0;
+        memory.reset();
+      }
     } catch {
       consecutiveFailures++;
     }
@@ -55,6 +63,7 @@ async function drain(): Promise<boolean> {
     let scanned = false;
     try { scanned = await scanIfDue(); } catch { /* it pauses, then it is due again */ }
     if (idle && !scanned) return true;
+    if (mustWait && !await memory.step()) return false;
   }
   return false;
 }

@@ -35,6 +35,7 @@ import {
   getEmbeddingGapStats,
 } from './message-store.js';
 import { getUnembeddedMessages } from './embed-queue.js';
+import { MemoryWait, fittingNow } from './embed-memory.js';
 import { ingestSessionMessages, embedMessageBatch } from './message-ingest.js';
 import { ensureModel, ensureBinary } from './embedder.js';
 import { withEmbedLock } from './embed-tenure.js';
@@ -235,10 +236,19 @@ async function backfillUnderLock(): Promise<boolean> {
   const embedStartTime = Date.now();
 
   let rounds = 0;
+  let waitedForMemory = false;
+  const memory = new MemoryWait();
   while (!cancelRequested && !memoryPressure() && rounds++ < 10_000) {
     // Fetch 2 batches worth of messages, split into concurrent work
-    const allMessages = getUnembeddedMessages(CATCHUP_BATCH_SIZE * 2);
-    if (allMessages.length === 0) { drained = true; break; }
+    const waiting = getUnembeddedMessages(CATCHUP_BATCH_SIZE * 2);
+    if (waiting.length === 0) { drained = true; break; }
+    const allMessages = await fittingNow(waiting);
+    if (allMessages.length === 0) {
+      if (await memory.step()) continue;
+      waitedForMemory = true;
+      break;
+    }
+    memory.reset();
 
     // Split into up to 2 batches for concurrent processing
     const batches: Array<typeof allMessages> = [];
@@ -282,7 +292,7 @@ async function backfillUnderLock(): Promise<boolean> {
     }
   }
 
-  if (!cancelRequested && memoryPressure()) {
+  if (!cancelRequested && (waitedForMemory || memoryPressure())) {
     writeStatus({ stoppedByMemoryPressure: true });
   }
 

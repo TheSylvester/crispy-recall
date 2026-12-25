@@ -42,7 +42,7 @@ import type {
   MessageRecord, MessageVectorRecord, SessionAliasRecord, SessionProvenanceRecord,
 } from './message-store.js';
 import { classifySession, type HookContext } from './session-classifier.js';
-import { DOC_PREFIX, EMBED_VERSION } from './embed-config.js';
+import { DOC_PREFIX, EMBED_VERSION, MAX_EMBED_CHARS } from './embed-config.js';
 import { loadEmbedInputs, type UnembeddedMessage } from './embed-queue.js';
 import { getDb, openReadonlyDb } from '../db.js';
 import { dbPath } from '../paths.js';
@@ -423,13 +423,6 @@ export async function ingestSessionMessages(
 // Semantic Embedding
 // ============================================================================
 
-/** Max characters to embed per message. Nomic's 8192 token context at ~1.9
- *  chars/token (worst case for dense code) = ~15,500 chars. 14,000 gives
- *  comfortable headroom (~7,400 tokens worst case). Exported so backfill
- *  scripts share the same limit — earlier versions had a stale 32K copy
- *  that produced >8192-token inputs on transcript-dense messages. */
-export const MAX_EMBED_CHARS = 14_000;
-
 /** Max messages to embed per call. Smaller batches give the parent more
  *  opportunities to check RSS between calls, limiting ONNX memory leak
  *  damage per IPC round-trip (~200ms/msg × 10 = 2s worst case).
@@ -536,7 +529,8 @@ export async function embedSessionMessages(
   const exhausted = new Set(force ? [] : exhaustedEmbedMessageIds());
   const ids = rows.filter(r => !exhausted.has(r.message_id) && r.message_text.trim()).map(r => r.message_id);
   // Cap batch size to avoid memory spikes (rest catches up on next turn)
-  const messages = loadEmbedInputs(ids.slice(0, MAX_EMBED_BATCH));
+  const { fittingNow } = await import('./embed-memory.js');
+  const messages = await fittingNow(loadEmbedInputs(ids.slice(0, MAX_EMBED_BATCH)));
   if (messages.length === 0) return 0;
 
   // Embed (resilient: one oversized message can't fail the whole batch)

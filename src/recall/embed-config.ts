@@ -37,3 +37,10 @@ export function buildEmbedText(messageText: string, prevText: string | null): st
   if (messageText.length >= ENRICH_MAX_CHARS || !prevText) return messageText;
   return prevText.slice(-ENRICH_PREV_CHARS) + ENRICH_SEP + messageText;
 }
+
+/** Max characters to embed per message. Nomic's 8192 token context at ~1.9
+ *  chars/token (worst case for dense code) = ~15,500 chars. 14,000 gives
+ *  comfortable headroom (~7,400 tokens worst case). Exported so backfill
+ *  scripts share the same limit — earlier versions had a stale 32K copy
+ *  that produced >8192-token inputs on transcript-dense messages. */
+export const MAX_EMBED_CHARS = 14_000;

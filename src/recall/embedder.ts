@@ -59,6 +59,8 @@ function gpuRuntime(): { ngl: number; libDir: string | null } | null {
   return _gpuRuntime;
 }
 
+export const usesGpu = (): boolean => gpuRuntime() !== null;
+
 /** Prepend a staged GPU lib dir to an existing dynamic-library search path. */
 function withGpuLibDir(libDir: string, sep: string): string {
   const gpu = gpuRuntime();
@@ -846,7 +848,7 @@ async function waitForHealth(socketPath: string, child: ChildProcess): Promise<v
 }
 
 /** The longest input the model takes. */
-const MAX_CONTEXT = 8192;
+export const MAX_CONTEXT = 8192;
 
 /**
  * Context of a one-shot child for `tokens`: buffers of the full size cost half of
@@ -863,7 +865,7 @@ export function contextFor(tokens: number): number {
 }
 
 /** At most one token for each UTF-16 unit, and the two that mark start and end. */
-const maxTokens = (text: string) => text.length + 2;
+export const maxTokens = (text: string) => text.length + 2;
 
 /**
  * All three sizes, always equal: a text above a batch size gets HTTP 500 from
