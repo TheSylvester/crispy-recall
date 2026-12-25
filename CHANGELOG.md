@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.7 — 2026-12-25
+
+- Satellites write one line for all unchanged transcripts of a push instead of
+  one line each, and `push.log` starts anew above 20 MB. `recall doctor` and
+  `recall status` read the end of the present and the previous log.
+
 ## 0.5.6 — 2026-12-25
 
 - Storing a long session again takes about a tenth of the time.
