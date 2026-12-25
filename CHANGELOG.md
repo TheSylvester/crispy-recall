@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.8 — 2026-12-25
+
+- Linux without a graphics card: the background embedder looks at the free
+  memory first. One long message can take 4.5 GB there, so it waits until the
+  memory holds it, and shorter ones go on. What waits stays in the queue and is
+  searchable by keyword. A computer that never has enough memory free keeps
+  its longest messages without a vector.
+- When the embedding server fails, it is ended before another process takes
+  over, so two models never run at once.
+
 ## 0.5.7 — 2026-12-25
 
 - Satellites write one line for all unchanged transcripts of a push instead of
