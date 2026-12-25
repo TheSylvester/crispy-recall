@@ -55,6 +55,19 @@ describe('ingest error and identity recovery', () => {
     expect(getMessageByUuid('parent', 'shared-uuid')?.message_id).toBe('shared-uuid');
     expect((await ingestSessionMessages('fork', fork, 'claude', { force: true })).chunksCreated).toBe(2);
   });
+  it('indexes a message whose time is missing or unreadable, and keeps the vectors of its session', async () => {
+    const text = 'a message that is long enough to earn a vector of its own';
+    const path = transcript('time', [
+      entry('first', text), entry('bad', text, { timestamp: 'yesterday' }), entry('none', text, { timestamp: undefined }), entry('last', text),
+    ]);
+    await ingestSessionMessages('time', path, 'claude');
+    const d = getDb(dbPath());
+    expect(d.all('SELECT message_id FROM messages ORDER BY message_seq').map(r => r.message_id)).toEqual(['first', 'bad', 'none', 'last']);
+    expect(d.get('SELECT COUNT(DISTINCT created_at) AS n FROM messages').n).toBe(1); // the time of the message before
+    insertMessageVectors(getUnembeddedMessages(10).map(m => ({ messageId: m.message_id, input: m.embed_text, embeddingQ8: new Int8Array(768), norm: 1, quantScale: 1 })));
+    await ingestSessionMessages('time', path, 'claude');
+    expect(d.get('SELECT COUNT(*) AS n FROM message_vectors').n).toBe(4);
+  });
   it('repairs old meta-filter sequence shifts without deleting rows or needing changed mtimes', async () => {
     const path = transcript('sequence', [entry('first', 'first'), entry('meta', 'hidden setup', { isMeta: true }), entry('third', 'third'), entry('fourth', 'fourth')]);
     await ingestSessionMessages('sequence', path, 'claude');
@@ -132,7 +145,7 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('does not wa
     // failure rather than correctly refusing this as a cross-host collision.
     d.run("DELETE FROM session_provenance WHERE session_id = 'unreadable'");
     const st = statSync(path);
-    const outcome = await runPushIngest({ host: 'fixture', vendor: 'claude', rel: 'projects/fixture/unreadable.jsonl', abs: path, reset: true, meta: {}, mtimeInt: Math.floor(st.mtimeMs), size: st.size }, { log() {}, spawnEmbed() {}, onRefused() {} });
+    const outcome = await runPushIngest({ host: 'fixture', vendor: 'claude', rel: 'projects/fixture/unreadable.jsonl', abs: path, meta: {}, mtimeInt: Math.floor(st.mtimeMs), size: st.size }, { log() {}, spawnEmbed() {}, onRefused() {} });
     expect(outcome).toBe('failed');
     expect(getMessageByUuid('unreadable', 'readable-first')).not.toBeNull();
     expect(d.get('SELECT * FROM ingest_watermark WHERE transcript_path = ?', [path])).toEqual(original);

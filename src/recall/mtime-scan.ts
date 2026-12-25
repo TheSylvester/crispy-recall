@@ -25,6 +25,7 @@ import { statSync } from 'node:fs';
 import { getDb } from '../db.js';
 import { dbPath } from '../paths.js';
 import { transcriptFiles } from './transcript-files.js';
+import { pendingResets } from './mirror-reset.js';
 import { transcriptRoots } from './transcript-roots.js';
 import { log } from '../log.js';
 import { ingestSessionMessages, queryLocalEvidence } from './message-ingest.js';
@@ -46,6 +47,8 @@ export interface ScanResult {
    *  from `failed`, which means "retry me on the next sweep". */
   refused: number;
   failed: number;
+  /** Messages added or corrected. */
+  rows: number;
 }
 
 /** A home or mirror vendor directory and its layout. */
@@ -61,6 +64,8 @@ export interface MtimeScanOptions {
    *  returned string is the refusal reason: the file counts as `failed`, is
    *  not ingested, and its watermark is left untouched. */
   guard?: (file: string, vendor: TranscriptVendor) => string | null;
+  /** Full repair: read every file, also an unchanged one (IngestOptions.correct). */
+  correct?: boolean;
 }
 
 export async function mtimeScan(opts?: MtimeScanOptions): Promise<ScanResult> {
@@ -73,7 +78,9 @@ export async function mtimeScan(opts?: MtimeScanOptions): Promise<ScanResult> {
     watermarks.set(row.transcript_path, row);
   }
 
-  const result: ScanResult = { scanned: 0, unchanged: 0, ingested: 0, refused: 0, failed: 0 };
+  const resets = pendingResets(db);
+
+  const result: ScanResult = { scanned: 0, unchanged: 0, ingested: 0, refused: 0, failed: 0, rows: 0 };
 
   for (const root of roots) {
     const { vendor } = root;
@@ -92,14 +99,18 @@ export async function mtimeScan(opts?: MtimeScanOptions): Promise<ScanResult> {
       if (local && !(unchanged && known.evidence_version === '')) {
         try { version = local.version(file); } catch { /* unreadable: retry next scan */ }
       }
-      if (unchanged && (!local || known.evidence_version === '' || known.evidence_version === version)) {
+      if (unchanged && !opts?.correct && !resets.has(file) && (!local || known.evidence_version === '' || known.evidence_version === version)) {
         result.unchanged++;
         continue;
       }
       const sessionId = sessionIdFromPath(file, vendor);
       if (opts?.guard) {
-        let refusal: string | null = null;
-        try { refusal = opts.guard(file, vendor); } catch (e) { refusal = (e as Error).message; }
+        let refusal: string | null;
+        try { refusal = opts.guard(file, vendor); } catch (e) {
+          result.failed++;
+          log({ level: 'warn', source: 'recall:mtime-scan', summary: `Cannot judge, retried by the next scan: ${file}: ${(e as Error).message}` });
+          continue;
+        }
         if (refusal !== null) {
           result.refused++;
           // DEBUG, not warn: a refusal is permanent, so every sweep would
@@ -121,7 +132,11 @@ export async function mtimeScan(opts?: MtimeScanOptions): Promise<ScanResult> {
         // never actually ingested, marking a corrupt transcript permanently
         // clean (it would only be retried if its mtime/size later changed).
         const evidence = local?.read(file, sessionId, queryLocalEvidence);
-        const ingestResult = await ingestSessionMessages(sessionId, file, vendor, evidence ? { evidence } : undefined);
+        const ingestResult = await ingestSessionMessages(sessionId, file, vendor, {
+          ...(evidence ? { evidence } : {}),
+          ...(opts?.correct ? { correct: true } : {}),
+        });
+        result.rows += ingestResult.chunksCreated;
         if (ingestResult.error) {
           result.failed++;
           log({

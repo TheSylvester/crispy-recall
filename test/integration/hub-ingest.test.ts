@@ -15,19 +15,20 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync,
+  appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir, platform } from 'node:os';
 import { join, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
 import { _setTestRoot, dbPath, recallRoot, remoteRoot, transcriptGlob } from '../../src/paths.js';
 import { _resetDb, getDb } from '../../src/db.js';
 import { ingestSessionMessages } from '../../src/recall/message-ingest.js';
+import { insertMessages } from '../../src/recall/message-store.js';
 import { mtimeScan } from '../../src/recall/mtime-scan.js';
 import { runPushIngest, type PushIngestDeps, type PushIngestJob } from '../../src/hub/ingest-queue.js';
-import { mirrorFilePath, mirrorRoots, mirrorVendorRoot, writeSidecar } from '../../src/hub/mirror.js';
+import { appendMirrorBytes, mirrorFilePath, mirrorRoots, mirrorVendorRoot, writeSidecar } from '../../src/hub/mirror.js';
 import { metaToSidecar } from '../../src/hub/protocol.js';
 import { runMirrorSweep } from '../../src/hub/sweep.js';
 import { pauseJob } from '../../src/recall/periodic.js';
@@ -39,6 +40,8 @@ import {
 } from '../../src/installer/doctor.js';
 import { writeHubConfig } from '../../src/installer/config.js';
 import { clearProjectKeyCache } from '../../src/recall/project-key.js';
+import { fileIdentity, incomingPath, markReset, pendingReset } from '../../src/recall/mirror-reset.js';
+import { repairMessages } from '../../src/recall/repair-messages.js';
 import { appendPath, authHeaders, claudeEntry, codexRollout, metaHeader, req } from './helpers/hub-harness.js';
 
 // `repair --full` runs the embedding backfill in-process. Unmocked it downloads
@@ -77,7 +80,7 @@ function stageMirror(host: string, rel: string, body: string, meta: PushIngestJo
   writeFileSync(abs, body);
   writeSidecar(abs, metaToSidecar(host, meta, new Date().toISOString()));
   const st = statSync(abs);
-  return { host, vendor, rel, abs, mtimeInt: Math.floor(st.mtimeMs), size: st.size, meta, reset: false };
+  return { host, vendor, rel, abs, mtimeInt: Math.floor(st.mtimeMs), size: st.size, meta };
 }
 
 /** A two-commit git repository under the sandbox. Returns its path. */
@@ -266,7 +269,7 @@ describe.skipIf(win32)('runPushIngest (§2.4)', () => {
     // The satellite pushes a DIFFERENT transcript with the same id.
     const rel = `projects/-sat-proj/${sid}.jsonl`;
     const job = stageMirror('sat1', rel, claudeEntry(sid, 0, 'satellite imposter turn, long enough to clear the fifty character floor', { uuid: `${sid}-other-0` }), { cwd: '/sat/proj', key: 'path:/sat/proj' });
-    job.reset = true; // even a reset (force) must never delete the hub's rows
+    markReset(db, job.abs, job.abs, null); // even a reset must never delete the hub's rows
     const d = deps();
     expect(await runPushIngest(job, d)).toBe('refused');
     const after = JSON.stringify({
@@ -366,15 +369,22 @@ describe.skipIf(win32)('sweep, mtimeScan roots, repair --full (§2.5)', () => {
     expect(again.ingested).toBeGreaterThanOrEqual(1);
     expect(snapshot()).toBe(snap);
 
-    // repair --full: prints the host list, deletes, re-ingests the mirror with the sidecar key intact.
+    // repair --full: prints the host list and reads the mirror again with the sidecar key intact.
     const r = await repairFull({ yes: true });
-    expect(r.refused).toBe(false);
     expect(r.mirrorHosts).toContain('sat1');
     expect(snapshot()).toBe(snap); // keys intact AND the refused collision file was not merged by the catch-up
     expect(existsSync(`${job.abs}.meta.json`)).toBe(true);
     const wm = getDb(dbPath()).get('SELECT vendor FROM ingest_watermark WHERE transcript_path = ?', [job.abs]);
     expect(wm).toEqual({ vendor: 'claude' });
     expect(mirrorRoots().some((m) => m.root === mirrorVendorRoot('sat1', 'claude') && m.vendor === 'claude')).toBe(true);
+  });
+
+  it('a sweep uses the hook evidence that a push left in the sidecar', async () => {
+    const sid = randomUUID();
+    const rel = `sessions/2026/09/05/rollout-2026-09-05T00-00-00-${sid}.jsonl`;
+    stageMirror('cdx-hook', rel, codexRollout(sid, 'the work of a sub-agent'), { hook: { payloadSessionId: randomUUID(), isSubagent: true } }, 'codex');
+    await mtimeScan({ roots: [{ root: mirrorVendorRoot('cdx-hook', 'codex'), vendor: 'codex' }] });
+    expect(getDb(dbPath()).all('SELECT DISTINCT retrieval_class FROM messages WHERE session_id = ?', [sid])).toEqual([{ retrieval_class: 'agent' }]);
   });
 
   it('mtimeScan roots take the vendor from the root (codex mirror ingested as codex)', async () => {
@@ -393,26 +403,159 @@ describe.skipIf(win32)('sweep, mtimeScan roots, repair --full (§2.5)', () => {
     expect(r.scanned).toBe(1);
   });
 
-  it('repair --full refuses (exit path) when remoteRoot() exists with zero mirror roots and touches nothing', async () => {
+  it('repair --full keeps the history of a mirror that is gone', async () => {
     const sid = randomUUID();
-    const local = join(process.env['CLAUDE_CONFIG_DIR']!, 'projects', 'local', `${sid}.jsonl`);
-    writeFileSync(local, claudeEntry(sid, 0, 'tiny', { cwd: '/hub/proj' }));
-    await ingestSessionMessages(sid, local, 'claude');
-    const db = getDb(dbPath());
-    const before = (db.get('SELECT COUNT(*) c FROM messages') as { c: number }).c;
-    expect(before).toBeGreaterThan(0);
+    const job = stageMirror('sat-gone', `projects/-home-u-proj/${sid}.jsonl`, claudeEntry(sid, 0, 'tiny', { cwd: '/home/u/proj' }), { cwd: '/home/u/proj', key: KEY });
+    expect(await runPushIngest(job, deps())).toBe('ingested');
+    const snap = snapshot();
     const emptyRemote = join(sandbox, 'empty-remote');
     mkdirSync(join(emptyRemote, 'ghost-host'), { recursive: true }); // a host dir with no vendor dir
     const prev = process.env['RECALL_REMOTE_ROOT'];
     process.env['RECALL_REMOTE_ROOT'] = emptyRemote;
     try {
-      expect(mirrorRoots()).toEqual([]);
       const r = await repairFull({ yes: true });
-      expect(r.refused).toBe(true);
-      expect((db.get('SELECT COUNT(*) c FROM messages') as { c: number }).c).toBe(before);
+      expect(r.mirrorHosts).toEqual([]);
+      expect(snapshot()).toBe(snap);
     } finally {
       process.env['RECALL_REMOTE_ROOT'] = prev;
     }
+  });
+});
+
+describe.skipIf(win32)('in-process daemon: a rewritten transcript in several requests', () => {
+  const sweeps: Record<string, () => Promise<unknown>> = {
+    'nothing': async () => {}, 'a sweep': () => runMirrorSweep(), 'a repair': () => repairMessages(),
+  };
+  // A request most often ends inside a line, and only the first one says reset.
+  it.each(Object.keys(sweeps))('replaces the old rows once it is complete, with %s in between', async (between) => {
+    const sid = randomUUID();
+    const rel = `projects/-w/${sid}.jsonl`;
+    const mirror = mirrorFilePath('rewriter', 'claude', rel);
+    const lines = (version: string) => [0, 1, 2].map((i) => claudeEntry(sid, i, `${version} of message ${i}`)).join('');
+    const texts = () => getDb(dbPath()).all('SELECT message_text FROM messages WHERE session_id = ? ORDER BY message_seq', [sid]).map((r) => r['message_text']);
+    const versions = (version: string) => [0, 1, 2].map((i) => `${version} of message ${i}`);
+    const token = issueHubToken('rewriter');
+    const h = await startHubServer({ bind: '127.0.0.1', port: 0, sweepMs: null, startupSweep: false, spawnEmbed: () => { /* never */ } });
+    try {
+      const url = `http://127.0.0.1:${h.port}`;
+      const put = async (offset: number, body: string, meta: object, status = 200) => {
+        const headers = authHeaders(token, { 'x-recall-meta': metaHeader(meta) });
+        expect((await req(url, { method: 'PUT', path: appendPath('claude', rel, offset), headers, body })).status).toBe(status);
+        await h.queue.idle(5_000);
+      };
+      const manifest = async (size: number) => {
+        const r = await req(url, { method: 'POST', path: '/v1/push/manifest', headers: authHeaders(token, { 'content-type': 'application/json' }), body: JSON.stringify({ vendor: 'claude', full: false, files: [{ path: rel, size, mtime: 1 }] }) });
+        return (r.json().files as unknown[])[0];
+      };
+      await put(0, lines('version 1'), { final: true });
+
+      const rewritten = lines('version 2');
+      const cut = rewritten.indexOf('message 1');
+      await put(0, rewritten.slice(0, cut), { reset: true });
+      await sweeps[between]!();
+      expect(texts()).toEqual(versions('version 1')); // nothing is lost while it is not complete
+      expect(await manifest(rewritten.length)).toEqual({ path: rel, offset: cut });
+      expect(await manifest(cut)).toEqual({ path: rel, offset: 0, reset: true });
+      await put(cut + 1, 'x', { final: true }, 409);
+      // The last part needs the proof that nobody rewrote the file again since the first.
+      await put(cut, rewritten.slice(cut), { final: true }, 409);
+      await put(cut, rewritten.slice(cut), { final: true, prefix: 'f'.repeat(64) }, 409);
+      expect(texts()).toEqual(versions('version 1'));
+      await put(cut, rewritten.slice(cut), { final: true, prefix: createHash('sha256').update(rewritten.slice(0, cut)).digest('hex') });
+      expect(texts()).toEqual(versions('version 2'));
+      expect(readFileSync(mirror, 'utf8')).toBe(rewritten);
+      expect(existsSync(incomingPath(mirror))).toBe(false);
+
+      // The reset is used up: the next append keeps the rows that are there.
+      const rowids = () => getDb(dbPath()).all('SELECT rowid FROM messages WHERE session_id = ? ORDER BY message_seq', [sid]).map((r) => r['rowid']);
+      const before = rowids();
+      await put(rewritten.length, claudeEntry(sid, 3, 'one more'), { final: true });
+      expect(rowids().slice(0, 3)).toEqual(before);
+      expect(texts()).toHaveLength(4);
+    } finally { await h.stop(); }
+  });
+});
+
+describe.skipIf(win32)('a pending reset', () => {
+  const stage = async (version: string, more = (_sid: string) => '') => {
+    const sid = randomUUID();
+    const job = stageMirror('resetter', `projects/-w/${sid}.jsonl`, claudeEntry(sid, 0, version) + more(sid), {});
+    expect(await runPushIngest(job, deps())).toBe('ingested');
+    return { sid, job, text: () => (getDb(dbPath()).get('SELECT message_text FROM messages WHERE session_id = ?', [sid]) as { message_text: string } | undefined)?.message_text };
+  };
+  const swap = (abs: string, body: string) => {
+    const r = appendMirrorBytes(abs, Buffer.from(body), {
+      offset: 0, reset: true, final: true, now: new Date(), beforeSwap: (file, old) => markReset(getDb(dbPath()), abs, file, old),
+    });
+    expect(r.ok).toBe(true);
+  };
+  const read = (path: string) => ({ path, identity: fileIdentity(path), reset: pendingReset(getDb(dbPath()), path), oldIds: [] });
+  const provenance = (sid: string, path: string) => ({ sessionId: sid, vendor: 'claude' as const, kind: 'root' as const, parentSessionId: null, agentDepth: null, agentMeta: null, transcriptPath: path });
+
+  it('outlives a restart: the next sweep replaces the rows, also when size and time look unchanged', async () => {
+    const { sid, job, text } = await stage('version 1', (id) => claudeEntry(id, 1, 'only in version 1'));
+    const time = statSync(job.abs);
+    swap(job.abs, claudeEntry(sid, 0, 'version 2'));
+    swap(job.abs, claudeEntry(sid, 0, 'version 3')); // a second one before the first was ingested
+    utimesSync(job.abs, time.atime, time.mtime);
+    writeFileSync(incomingPath(job.abs), 'the first part of a third one');
+    await runMirrorSweep();
+    expect(text()).toBe('version 3');
+    expect(getDb(dbPath()).get('SELECT COUNT(*) AS n FROM messages WHERE session_id = ?', [sid])).toEqual({ n: 1 });
+    expect(pendingReset(getDb(dbPath()), job.abs)).toBeNull();
+    rmSync(incomingPath(job.abs));
+  });
+
+  it('is not used up by a reader of the old file, before or after the swap', async () => {
+    const { sid, job, text } = await stage('version 1');
+    const beforeMark = read(job.abs);
+    writeFileSync(incomingPath(job.abs), claudeEntry(sid, 0, 'version 2'));
+    markReset(getDb(dbPath()), job.abs, incomingPath(job.abs), null);
+    const store = (mirror: ReturnType<typeof read>) => insertMessages([], { mirror, provenance: provenance(sid, job.abs) });
+    expect(() => store(beforeMark)).toThrow(/replaced while it was read/);
+    const beforeSwap = read(job.abs);
+    store(beforeSwap);
+    expect(pendingReset(getDb(dbPath()), job.abs)).not.toBeNull();
+    renameSync(incomingPath(job.abs), job.abs);
+    expect(() => store(beforeSwap)).toThrow(/replaced while it was read/);
+    expect(text()).toBe('version 1');
+    await runMirrorSweep();
+    expect(text()).toBe('version 2');
+  });
+
+  it('empties a session whose new transcript has no message', async () => {
+    const { job, text } = await stage('version 1');
+    swap(job.abs, '{"type":"summary"}\n');
+    await runMirrorSweep();
+    expect(text()).toBeUndefined();
+  });
+
+  it('removes only what the old copy of the same file gave', async () => {
+    const { sid, job } = await stage('from the first file');
+    const texts = () => getDb(dbPath()).all('SELECT message_text FROM messages WHERE session_id = ? ORDER BY message_id', [sid]).map((r) => r['message_text']);
+    const other = stageMirror('resetter', `projects/-other/${sid}.jsonl`, claudeEntry(sid, 0, 'from the first file') + claudeEntry(sid, 1, 'from the second file'), {});
+    expect(await runPushIngest(other, deps())).toBe('ingested');
+    // The file that was ingested first, then the one that was ingested last.
+    swap(job.abs, claudeEntry(sid, 2, 'rewritten'));
+    await runMirrorSweep();
+    await runMirrorSweep(); // the other file is read again: message 0 is still there
+    expect(texts()).toEqual(['from the first file', 'from the second file', 'rewritten']);
+    swap(other.abs, claudeEntry(sid, 3, 'rewritten too'));
+    await runMirrorSweep();
+    await runMirrorSweep();
+    expect(texts()).toEqual(['rewritten', 'rewritten too']);
+  });
+
+  it('never touches a session of another machine', async () => {
+    const { sid, job, text } = await stage('of the first machine');
+    const foreign = stageMirror('stranger', `projects/-w/${sid}.jsonl`, claudeEntry(sid, 0, 'of another machine'), {});
+    markReset(getDb(dbPath()), foreign.abs, foreign.abs, null);
+    getDb(dbPath()).run("INSERT INTO ingest_watermark (transcript_path, last_mtime, last_size, vendor) VALUES (?, 1, 1, 'claude')", [foreign.abs]);
+    await repairMessages();
+    // Also when the guard has asked before the other machine's session came.
+    expect((await ingestSessionMessages(sid, foreign.abs, 'claude')).error).toMatch(/belongs to another machine/);
+    expect(text()).toBe('of the first machine');
+    expect(getDb(dbPath()).get('SELECT transcript_path FROM session_provenance WHERE session_id = ?', [sid])).toEqual({ transcript_path: job.abs });
   });
 });
 

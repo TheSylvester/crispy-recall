@@ -15,7 +15,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { getDb, closeDbBeforeChildSpawn, RETRIEVAL_SCHEMA_DDL, PROJECT_KEY_BACKFILL_KEY, LEGACY_CODEX_ID_SQL } from '../db.js';
-import { dbPath, binDir, remoteRoot } from '../paths.js';
+import { dbPath, binDir } from '../paths.js';
 import { mirrorRoots } from '../hub/mirror.js';
 import { log } from '../log.js';
 import {
@@ -143,84 +143,59 @@ function countPendingCodexSessions(): number {
 export interface RepairFullOptions { yes?: boolean }
 
 export interface RepairFullResult {
-  /** True when the run was refused (mirror root present but unenumerable) — nothing was touched. */
-  refused: boolean;
-  /** Mirror hosts whose transcripts were re-ingested beside the home roots. */
+  /** Mirror hosts whose transcripts were read beside the home roots. */
   mirrorHosts: string[];
+  /** Transcripts read. */
+  read: number;
+  /** Messages added or corrected. */
+  rows: number;
+  /** Transcripts that could not be read or stored. */
+  failed: number;
 }
 
 /**
- * Destructive full reingest: delete all messages (+ cascades to vectors/FTS)
- * and the ingest_watermark, then reingest every transcript from JSONL.
+ * Read every transcript on disk again, add the messages that are missing and
+ * correct those whose text differs. Nothing is deleted: the index also holds
+ * sessions whose transcript is gone, and no repair could bring them back.
  * Auto-confirms under `--yes` or when stdin is not a TTY (scriptable/testable).
  */
 export async function repairFull(opts: RepairFullOptions = {}): Promise<RepairFullResult> {
-  // Spec §2.5: the mirror is part of what a full repair re-ingests. Name the
-  // hosts BEFORE deleting, and refuse when `remoteRoot()` exists but holds no
-  // enumerable vendor root — a wipe now could never be re-ingested.
-  const roots = mirrorRoots();
-  const hosts = [...new Set(roots.map((r) => r.root.split('/').slice(-2)[0]!))].sort();
-  if (existsSync(remoteRoot()) && roots.length === 0) {
-    console.error(
-      `recall repair --full: ${remoteRoot()} exists but enumerates no mirror roots ` +
-      '(<host>/claude, <host>/codex or <host>/gemini) — refusing to delete the index. ' +
-      'Restore the mirror or remove the empty directory first.',
-    );
-    return { refused: true, mirrorHosts: [] };
-  }
-  console.log(hosts.length
-    ? `repair --full: mirror hosts to re-ingest: ${hosts.join(', ')}`
+  const mirrorHosts = [...new Set(mirrorRoots().map((r) => r.root.split('/').slice(-2)[0]!))].sort();
+  console.log(mirrorHosts.length
+    ? `repair --full: mirror hosts to read again: ${mirrorHosts.join(', ')}`
     : 'repair --full: no mirror hosts (home roots only)');
 
-  const auto = opts.yes || !process.stdin.isTTY;
-  if (!auto) {
+  if (!opts.yes && process.stdin.isTTY) {
     const go = await confirm({
-      message: 'This will delete all indexed messages and reingest every transcript from JSONL — confirm?',
+      message: 'This reads every transcript again, which can take long. Go on?',
       initialValue: false,
     });
     if (isCancel(go) || !go) {
       log({ source: 'installer/repair', level: 'info', summary: 'repair --full cancelled' });
-      return { refused: false, mirrorHosts: hosts };
+      return { mirrorHosts, read: 0, rows: 0, failed: 0 };
     }
   }
 
-  const d = db();
-  // BEGIN IMMEDIATE: acquire the write lock up front so a concurrent writer
-  // (a Stop hook mid-repair) waits on busy_timeout instead of hitting a
-  // deferred-transaction SQLITE_BUSY_SNAPSHOT under WAL.
-  d.exec('BEGIN IMMEDIATE');
-  try {
-    // DELETE FROM messages cascades to message_vectors (FK) + messages_fts (trigger).
-    d.exec('DELETE FROM messages;');
-    // REQUIRED: otherwise steady-state catch-up sees "no change" and reingests nothing.
-    d.exec('DELETE FROM ingest_watermark;');
-    // Provenance/aliases are rebuilt by the reingest's classifier — stale rows
-    // would otherwise pin old classifications onto freshly reingested sessions.
-    d.exec('DELETE FROM session_provenance;');
-    d.exec('DELETE FROM session_aliases;');
-    d.exec('COMMIT');
-  } catch (e) {
-    try { d.exec('ROLLBACK'); } catch { /* ignore */ }
-    throw e;
-  }
-  log({ source: 'installer/repair', level: 'info', summary: 'messages + ingest_watermark cleared — reingesting' });
-
-  // Reingest. The embed pass reuses the persisted embedder config (config.ts);
-  // repair does NOT re-detect or re-test the GPU.
-  const { startRecallCatchup } = await import('../recall/catchup.js');
+  // Home roots first, as everywhere: the collision guard of the mirrors asks
+  // whether a session id belongs to this machine.
   const { mtimeScan } = await import('../recall/mtime-scan.js');
+  const { runMirrorSweep } = await import('../hub/sweep.js');
+  const home = await mtimeScan({ correct: true });
+  const mirrors = await runMirrorSweep({ correct: true });
+  const result = {
+    mirrorHosts,
+    read: home.ingested + mirrors.ingested,
+    rows: home.rows + mirrors.rows,
+    failed: home.failed + mirrors.failed,
+  };
+  console.log(`repair --full: ${result.read} transcripts read, ${result.rows} messages added or corrected, ${result.failed} transcripts failed`);
+
+  // The embed pass reuses the persisted embedder config (config.ts); repair
+  // does NOT re-detect or re-test the GPU.
+  const { startRecallCatchup } = await import('../recall/catchup.js');
   await startRecallCatchup({ autoEmbed: true });
-  await mtimeScan();
-  // Mirror watermarks: listAllSessions (inside the catch-up) already ingested
-  // the mirror files; this pass records their (mtime, size) so the hub sweep
-  // sees them as unchanged. It is the hub's own sweep, so the cross-host
-  // collision guard (S11) applies here too. Sidecars are never touched.
-  if (roots.length > 0) {
-    const { runMirrorSweep } = await import('../hub/sweep.js');
-    await runMirrorSweep();
-  }
-  log({ source: 'installer/repair', level: 'info', summary: 'full repair reingest complete' });
-  return { refused: false, mirrorHosts: hosts };
+  log({ source: 'installer/repair', level: 'info', summary: 'full repair complete' });
+  return result;
 }
 
 // ---------------------------------------------------------------------------

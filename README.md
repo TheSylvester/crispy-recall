@@ -314,9 +314,9 @@ recall repair --messages
 recall backfill --auto-embed
 ```
 
-This repairs known transcripts without clearing retained history. Avoid
-`recall repair --full` unless you intend to rebuild the index from the transcripts
-still on disk. Do not downgrade to 0.1.6 or earlier after database conversion.
+This repairs known transcripts without clearing retained history.
+`recall repair --full` reads every transcript on disk and also corrects messages
+whose text differs. Do not downgrade to 0.1.6 or earlier after database conversion.
 
 ## Command reference
 
@@ -362,7 +362,7 @@ It is off by default: accepting the installer defaults, using `--yes` or a non-i
 
 The installed statusline never opens the database. Its only I/O is one guarded `git status` call with a 400 ms timeout; failure simply drops the git segment, and any segment whose input is missing is omitted. For composition with your own statusline, `recall statusline` prints only the bare, uncolored session-id chip. Uninstall removes the line only if recall still owns it, and doctor reports statusline problems as warnings.
 
-> **Warning:** `recall repair --full` is destructive: it replaces the index contents from the transcripts still on disk. If older source transcripts have already been cleaned up, their indexed history cannot be rebuilt. Prefer `--fts` or `--vectors` unless a full reingest is truly necessary. On a hub it also re-ingests the satellite mirror under `~/.recall/remote/`, and it refuses to run when that directory exists but enumerates no hosts — a satellite's history would otherwise be deleted and not rebuilt.
+> **Note:** `recall repair --full` reads every transcript on disk again, adds the messages that are missing and corrects those whose text differs. It deletes nothing, so history whose transcript is gone stays. On a hub it also reads the satellite mirror under `~/.recall/remote/`. Use `--fts` for a damaged text index and `--vectors` for damaged vectors. To start again from only the transcripts on disk, delete `recall.db`, `recall.db-wal` and `recall.db-shm` in `~/.recall/` and run `recall install`.
 
 ## Privacy and data
 

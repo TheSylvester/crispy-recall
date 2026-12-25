@@ -1,13 +1,11 @@
 /**
  * repair --fts / --vectors / --full tests.
  *
- * `repairFull` is destructive: it DELETEs every message (cascading to vectors
- * + FTS) and the ingest_watermark, then reingests from JSONL. This verifies:
- *   - the DELETE actually fires (a DB-only orphan row with no transcript is
- *     gone afterward),
- *   - reingest restores the real transcript-backed rows,
- *   - the ingest_watermark is cleared AND rebuilt (the documented footgun:
- *     forget to clear it and steady-state catch-up reingests nothing).
+ * `repairFull` reads every transcript again. This verifies:
+ *   - a damaged row gets the text of the transcript again and a missing one
+ *     comes back, also when the watermark says that the file did not change,
+ *   - nothing is deleted: a session whose transcript is gone, unreadable, empty
+ *     or shorter than the index stays, and unchanged messages keep their vectors.
  * Plus repairVectors clears embeddings and repairFts leaves FTS healthy.
  *
  * The embedder module is mocked wholesale: `repair --full` runs the embedding
@@ -16,7 +14,7 @@
  * binary and the 8-bit model from the network mid-test.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -117,32 +115,76 @@ describe('repair', () => {
     }
   });
 
-  it('full repair deletes orphans, reingests from JSONL, and rebuilds the watermark', async () => {
-    const realMessages = count('SELECT COUNT(*) AS c FROM messages'); // 3 sessions × 4
-    expect(realMessages).toBe(12);
-    expect(count('SELECT COUNT(*) AS c FROM ingest_watermark')).toBe(3);
+  it('full repair adds missing messages and corrects damaged ones, also in unchanged files', async () => {
+    const d = getDb(dbPath());
+    expect(count('SELECT COUNT(*) AS c FROM messages')).toBe(12); // 3 sessions × 4
+    await runEmbeddingBackfill();
+    const vectors = () => d.all("SELECT rowid, message_id FROM message_vectors WHERE message_id LIKE 'fix-sess-2-%' ORDER BY message_id");
+    const untouched = vectors();
+    expect(untouched).toHaveLength(3); // the first 'hi 0' is short and has no turn before it
+    d.run("UPDATE messages SET message_text = 'damaged' WHERE message_id = 'fix-sess-0-msg-1'");
+    d.run("DELETE FROM messages WHERE message_id = 'fix-sess-1-msg-2'");
 
-    // Inject a DB-only orphan with no backing transcript — repair must remove it.
-    getDb(dbPath()).run(
-      `INSERT INTO messages
-         (message_id, session_id, message_seq, message_text, project_id, created_at, message_role)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ['orphan-1', 'bogus-orphan', 0, 'no transcript backs this row', null, 1, 'user'],
-    );
-    expect(count("SELECT COUNT(*) AS c FROM messages WHERE session_id = 'bogus-orphan'")).toBe(1);
+    expect(await repairFull({ yes: true })).toEqual({ mirrorHosts: [], read: 3, rows: 2, failed: 0 });
 
-    await repairFull({ yes: true });
-
-    // Orphan gone (DELETE fired); real rows reingested; watermark rebuilt.
-    expect(count("SELECT COUNT(*) AS c FROM messages WHERE session_id = 'bogus-orphan'")).toBe(0);
-    expect(count('SELECT COUNT(*) AS c FROM messages')).toBe(realMessages);
-    expect(count('SELECT COUNT(*) AS c FROM ingest_watermark')).toBe(3);
-    // FTS index is consistent with the reingested rows.
+    expect(d.all('SELECT message_id, message_seq, message_text FROM messages ORDER BY session_id, message_seq')).toEqual(
+      [0, 1, 2].flatMap((s) => [0, 1, 2, 3].map((i) => ({ message_id: `fix-sess-${s}-msg-${i}`, message_seq: i, message_text: `hi ${i}` }))));
     expect(integrityCheck().ftsOk).toBe(true);
-    // …and the embed pass actually RAN: before the embed-lock ENOENT fix the
-    // backfill mistook a missing run/ directory for a held lock and yielded,
-    // so a full repair left every reingested row unvectorized.
-    expect(count('SELECT COUNT(*) AS c FROM message_vectors')).toBeGreaterThan(0);
+    expect(d.get("SELECT COUNT(*) AS n FROM messages_fts WHERE messages_fts MATCH 'damaged'")).toEqual({ n: 0 });
+    // The embed pass RAN for the two repaired sessions; the third kept its vectors.
+    expect(count('SELECT COUNT(*) AS c FROM message_vectors')).toBe(9);
+    expect(vectors()).toEqual(untouched);
+  });
+
+  it('full repair deletes nothing that no transcript can give back', async () => {
+    const file = (id: string, project = 'proj-a') => join(claudeRoot, 'projects', project, `${id}.jsonl`);
+    const ids = ['gone', 'unreadable', 'empty', 'shorter', 'emptied', 'split'];
+    for (const id of ids) writeFixtureSession(file(id), id);
+    await mtimeScan();
+    const d = getDb(dbPath());
+    const rows = () => d.all(`SELECT message_id, message_seq, message_text FROM messages
+      WHERE session_id IN (${ids.map((id) => `'${id}'`).join()}) ORDER BY message_id`);
+    const before = rows();
+    expect(before).toHaveLength(24);
+
+    const lines = (id: string) => readFileSync(file(id), 'utf8').trim().split('\n');
+    rmSync(file('gone'));
+    chmodSync(file('unreadable'), 0);
+    const readable = process.platform === 'win32' || process.getuid?.() === 0;
+    writeFileSync(file('empty'), '');
+    writeFileSync(file('shorter'), lines('shorter').slice(2).join('\n') + '\n');
+    writeFileSync(file('emptied'), lines('emptied').map((l) => l.replace('hi 1', '\\u0000')).join('\n') + '\n');
+    // Two files with one half each: both correct what is theirs.
+    const split = lines('split');
+    mkdirSync(join(claudeRoot, 'projects', 'proj-b'), { recursive: true });
+    writeFileSync(file('split'), split.slice(0, 2).join('\n') + '\n');
+    writeFileSync(file('split', 'proj-b'), split.slice(2).join('\n') + '\n');
+    d.run("UPDATE messages SET message_text = 'damaged' WHERE session_id = 'split'");
+    const result = await repairFull({ yes: true });
+
+    expect(rows()).toEqual(before);
+    expect(result).toMatchObject({ rows: 4, failed: readable ? 0 : 1 });
+    expect(integrityCheck().ftsOk).toBe(true);
+    for (const id of ids) rmSync(file(id), { force: true });
+    rmSync(file('split', 'proj-b'));
+  });
+
+  it('full repair does not shift the texts of a Codex transcript that lost its beginning', async () => {
+    const sid = randomUUID();
+    const dir = join(recallHome, 'codex-empty', 'sessions', '2026', '01', '01');
+    const file = join(dir, `rollout-2026-01-01T00-00-00-${sid}.jsonl`);
+    const line = (type: string, payload: object) => JSON.stringify({ timestamp: '2026-01-01T00:00:00.000Z', type, payload });
+    const meta = line('session_meta', { id: sid, cwd: '/tmp' });
+    const turns = ['one', 'two', 'three'].map((text) => line('response_item', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, [meta, ...turns].join('\n') + '\n');
+    await mtimeScan();
+    const texts = () => getDb(dbPath()).all('SELECT message_text FROM messages WHERE session_id = ? ORDER BY message_seq', [sid]).map((r) => r['message_text']);
+    expect(texts()).toEqual(['one', 'two', 'three']);
+    writeFileSync(file, [meta, ...turns.slice(1)].join('\n') + '\n');
+    await repairFull({ yes: true });
+    expect(texts()).toEqual(['one', 'two', 'three']);
+    rmSync(file);
   });
 
   it('repairVectors clears embeddings without touching messages', () => {

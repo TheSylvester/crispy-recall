@@ -4,7 +4,7 @@
  * The reader used ONE fixed 8 KB buffer, so any rollout whose first line was
  * longer failed to parse: the whole meta went invisible, `git.repository_url`
  * with it, and subagent child rollouts leaked into the index as hot roots.
- * The read is now bounded read-to-first-newline (256 KB), decoded exactly once
+ * The read is now bounded read-to-first-newline (8 MB), decoded exactly once
  * so a multi-byte character on a chunk boundary survives.
  *
  * `_setTestRoot` does not cross a process boundary: every new suite that spawns
@@ -15,14 +15,15 @@
  * `recallRoot()` to the live `~/.recall` (paths.ts:35-40).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { extractCodexSessionMeta } from '../../src/adapters/codex/codex-jsonl-reader.js';
 import { classifySession } from '../../src/recall/session-classifier.js';
 import { _setTestRoot, dbPath } from '../../src/paths.js';
-import { _resetDb } from '../../src/db.js';
+import { _resetDb, getDb } from '../../src/db.js';
+import { mtimeScan } from '../../src/recall/mtime-scan.js';
 
 const PARENT = '22222222-3333-4444-5555-666666666666';
 const CHILD = '11111111-2222-3333-4444-555555555555';
@@ -35,11 +36,7 @@ const prevEnv: Record<string, string | undefined> = {};
 /** A session_meta line padded to at least `bytes` by growing the git object. */
 function metaLine(payload: Record<string, unknown>, bytes: number): string {
   const line = () => JSON.stringify({ timestamp: '2026-09-04T00:00:00.000Z', type: 'session_meta', payload });
-  let pad = 0;
-  while (Buffer.byteLength(line()) < bytes) {
-    pad += 1;
-    (payload['git'] as Record<string, unknown>)['branch'] = 'b'.repeat(pad * 512);
-  }
+  (payload['git'] as Record<string, unknown>)['branch'] = 'b'.repeat(Math.max(bytes - Buffer.byteLength(line()), 0) + 512);
   return line();
 }
 
@@ -53,7 +50,7 @@ beforeEach(() => {
   // classifySession is NOT pure: lookupStoredProvenance opens getDb(dbPath()).
   // Without this block dbPath() resolves to the owner's live ~/.recall.
   recallHome = join(tmpdir(), `recall-metacap-${randomUUID()}`);
-  dir = join(recallHome, 'rollouts');
+  dir = join(recallHome, 'codex', 'sessions');
   mkdirSync(dir, { recursive: true });
   restoreRoot = _setTestRoot(recallHome);
   for (const k of ['RECALL_HOME', 'RECALL_REMOTE_ROOT', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME']) prevEnv[k] = process.env[k];
@@ -94,15 +91,24 @@ describe('codex session_meta read cap', () => {
     expect(meta!.git?.repository_url).toBe('git@github.com:owner/repo.git');
   });
 
-  it('refuses a 300 KB first line (past the 256 KB bound) — returns null', () => {
-    const line = metaLine({
-      id: PARENT,
-      cwd: '/home/u/proj',
-      git: { commit_hash: 'abc123', branch: 'main', repository_url: 'git@github.com:owner/repo.git' },
-    }, 300 * 1024);
-    expect(Buffer.byteLength(line)).toBeGreaterThan(300 * 1024);
+  it('parses a 300 KB first line, and refuses one past the 8 MB bound', () => {
+    const line = (bytes: number) => metaLine({ id: PARENT, cwd: '/home/u/proj', git: { branch: 'main' } }, bytes);
+    const file = `rollout-2026-09-04T00-01-00-${PARENT}.jsonl`;
+    expect(extractCodexSessionMeta(writeRollout(file, line(300 * 1024)))?.id).toBe(PARENT);
+    expect(extractCodexSessionMeta(writeRollout(file, line(8 * 1024 * 1024)))).toBeNull();
+  });
 
-    expect(extractCodexSessionMeta(writeRollout(`rollout-2026-09-04T00-01-00-${PARENT}.jsonl`, line))).toBeNull();
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('does not take a sub-agent for a normal session after a read error', async () => {
+    const line = metaLine({ id: CHILD, cwd: '/home/u/proj', git: { branch: 'main' }, source: { subagent: { thread_spawn: { parent_thread_id: PARENT, depth: 1 } } } }, 1024);
+    const path = writeRollout(`rollout-2026-09-04T00-03-00-${CHILD}.jsonl`, line, [
+      JSON.stringify({ timestamp: '2026-09-04T00:03:01.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'child work' }] } }),
+    ]);
+    chmodSync(path, 0);
+    expect(() => classifySession({ sessionId: CHILD, transcriptPath: path, vendor: 'codex' })).toThrow(/EACCES/);
+    expect(await mtimeScan({ vendors: ['codex'] })).toMatchObject({ scanned: 1, ingested: 0, failed: 1 });
+    chmodSync(path, 0o600);
+    expect(await mtimeScan({ vendors: ['codex'] })).toMatchObject({ ingested: 1, failed: 0 });
+    expect(getDb(dbPath()).all('SELECT DISTINCT retrieval_class FROM messages')).toEqual([{ retrieval_class: 'agent' }]);
   });
 
   it('classifies a subagent child with a 20 KB session_meta as agent via codex-meta', () => {

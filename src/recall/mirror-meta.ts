@@ -45,6 +45,13 @@ export function isUnderRemoteRoot(p: string): boolean {
   return resolve(p).startsWith(resolve(remoteRoot()) + sep);
 }
 
+/** `<remoteRoot()>/<host>/` of a mirrored transcript, else null. */
+export function mirrorHostRoot(p: string): string | null {
+  const root = `${remoteRoot().replace(/\\/g, '/').replace(/\/+$/, '')}/`;
+  const norm = p.replace(/\\/g, '/');
+  return norm.startsWith(root) ? `${root}${norm.slice(root.length).split('/')[0]}/` : null;
+}
+
 /**
  * Read `<transcriptPath>.meta.json`. Tolerant: any missing file, unreadable
  * file, malformed JSON, foreign version, or non-string `key` yields `null`,

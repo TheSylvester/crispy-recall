@@ -1,4 +1,4 @@
-import type { TranscriptVendor } from './transcript-layout.js';
+import { layouts, type TranscriptVendor } from './transcript-layout.js';
 /**
  * Message Store — Message-level persistence for the recall pipeline
  *
@@ -18,12 +18,14 @@ import type { TranscriptVendor } from './transcript-layout.js';
  * @module recall/message-store
  */
 
-import { getDb } from '../db.js';
+import { getDb, type RecallDb } from '../db.js';
 import { dbPath, ensureDir as ensureRecallDir } from '../paths.js';
 import { sanitizeFts5Query } from './query-sanitizer.js';
 import { dotProductQ8 } from './quantize.js';
 import { TopN } from './top-n.js';
 import { EMBED_VERSION } from './embed-config.js';
+import { mirrorHostRoot } from './mirror-meta.js';
+import { takeReset, type MirrorRead } from './mirror-reset.js';
 import { NEEDS_VECTOR_SQL, dequeueEmbedded, loadEmbedInputs, requeueSession } from './embed-queue.js';
 
 // ============================================================================
@@ -97,6 +99,9 @@ function ensureDir() {
  * deleted inside the SAME transaction as the insert, so a force re-ingest can
  * never leave the session transiently empty in the index on a crash/rollback.
  *
+ * After a mirror reset the rows that the old copies of the file gave are deleted
+ * the same way. Rows that only another file gave stay.
+ *
  * `opts.provenance` / `opts.aliases` persist the session's classification in
  * the SAME transaction. When provenance reclassifies an already-ingested
  * session to 'agent' (e.g. a SubagentStop arriving after a T1 scan indexed a
@@ -107,6 +112,11 @@ export function insertMessages(
   messages: MessageRecord[],
   opts?: {
     replaceSessionId?: string;
+    /** The stored text of a message is corrected when the source has another. */
+    correct?: boolean;
+    /** The mirror that was read, and after a reset the ids that its old copies
+     *  gave: those rows go (mirror-reset.ts). */
+    mirror?: MirrorRead & { oldIds: string[] };
     provenance?: SessionProvenanceRecord;
     aliases?: SessionAliasRecord[];
     /**
@@ -138,16 +148,25 @@ export function insertMessages(
   d.exec('BEGIN IMMEDIATE');
   let inserted = 0;
   try {
-    if (opts?.replaceSessionId) {
+    const mirror = opts?.mirror;
+    const sessionId = opts?.provenance?.sessionId;
+    if (mirror && sessionId) assertSameMachine(d, sessionId, mirror.path);
+    const reset = mirror ? takeReset(d, mirror) : false;
+    const deleteRows = (where: string, params: unknown[]) => {
       // Delete vectors explicitly (belt-and-suspenders with the CASCADE), then
       // messages — the messages_fts delete trigger fires automatically.
-      d.run(
-        `DELETE FROM message_vectors WHERE message_id IN
-         (SELECT message_id FROM messages WHERE session_id = ?)`,
-        [opts.replaceSessionId],
-      );
-      d.run('DELETE FROM messages WHERE session_id = ?', [opts.replaceSessionId]);
+      d.run(`DELETE FROM message_vectors WHERE message_id IN (SELECT message_id FROM messages WHERE ${where})`, params);
+      d.run(`DELETE FROM messages WHERE ${where}`, params);
+    };
+    if (opts?.replaceSessionId) deleteRows('session_id = ?', [opts.replaceSessionId]);
+    else if (reset && sessionId) {
+      deleteRows('session_id = ? AND message_id IN (SELECT value FROM json_each(?))',
+        [sessionId, JSON.stringify(mirror!.oldIds.flatMap(id => [id, `session:${sessionId}:${id}`]))]);
+      // Another file of the session may have given some of them too: read it again.
+      d.run(`DELETE FROM ingest_watermark WHERE transcript_path LIKE '%' || ? || '.jsonl' AND transcript_path != ?`, [sessionId, mirror!.path]);
     }
+    const correct = opts?.correct || reset;
+    const seen = new Set<string>();
     const stmt = d.prepare(
       `INSERT OR IGNORE INTO messages
        (message_id, session_id, message_seq, message_text, project_id, created_at, message_role, retrieval_class, project_key)
@@ -187,6 +206,11 @@ export function insertMessages(
       const owner = d.get('SELECT session_id FROM messages WHERE message_id = ?', [m.message_id]) as { session_id: string } | undefined;
       const id = scoped || (owner && owner.session_id !== m.session_id) ? scopedId : m.message_id;
       const existing = d.get('SELECT message_seq FROM messages WHERE message_id = ? AND session_id = ?', [id, m.session_id]) as { message_seq: number } | undefined;
+      // The first of two entries with one id counts, as for an insert.
+      const corrects = correct && existing !== undefined && !seen.has(id)
+        && !(partialSessions.has(m.session_id) && opts?.provenance && layouts[opts.provenance.vendor].positionalIds)
+        && d.get('SELECT 1 FROM messages WHERE message_id = ? AND message_text != ?', [id, m.message_text]) !== undefined;
+      seen.add(id);
       let sequence = m.message_seq;
       if (partialSessions.has(m.session_id)) {
         sequence = existing?.message_seq ?? partialSessions.get(m.session_id)! + 1;
@@ -195,7 +219,7 @@ export function insertMessages(
       // Equivalent to the old `EXISTS(seq >= sequence)` probe: a stored row at
       // or after this sequence exists iff the session's max reaches it.
       const insertsPredecessor = !existing && sequence <= (maxStoredSeq.get(m.session_id) ?? -1);
-      if ((existing && existing.message_seq !== sequence) || insertsPredecessor) {
+      if ((existing && existing.message_seq !== sequence) || insertsPredecessor || corrects) {
         // Renumber old filtered-basis rows on every reingest. Their adjacency
         // vectors are stale; invalidate the entire session atomically.
         if (!invalidatedSessions.has(m.session_id)) {
@@ -203,6 +227,10 @@ export function insertMessages(
           invalidatedSessions.add(m.session_id);
         }
         d.run('UPDATE messages SET message_seq = ? WHERE message_id = ? AND session_id = ?', [sequence, id, m.session_id]);
+        if (corrects) {
+          inserted += (d.run('UPDATE messages SET message_text = ?, message_role = ?, created_at = ? WHERE message_id = ?',
+            [m.message_text, m.message_role, m.created_at, id]) as { changes: number }).changes;
+        }
       }
       maxStoredSeq.set(m.session_id, Math.max(maxStoredSeq.get(m.session_id) ?? -1, sequence));
       inserted += (stmt.run([
@@ -280,6 +308,14 @@ export function insertMessages(
   } catch (e) {
     d.exec('ROLLBACK');
     throw e;
+  }
+}
+
+/** The collision guards ask before they read. This one asks under the write lock. */
+function assertSameMachine(d: RecallDb, sessionId: string, mirror: string): void {
+  const row = d.get('SELECT transcript_path FROM session_provenance WHERE session_id = ?', [sessionId]) as { transcript_path: string | null } | undefined;
+  if (row?.transcript_path && !row.transcript_path.startsWith(mirrorHostRoot(mirror) ?? '')) {
+    throw new Error(`session ${sessionId} belongs to another machine: ${row.transcript_path}`);
   }
 }
 

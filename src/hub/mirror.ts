@@ -11,13 +11,14 @@
  */
 
 import {
-  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, renameSync, statSync, writeSync,
+  closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, renameSync, statSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { transcriptVendors } from '../recall/transcript-layout.js';
 import { remoteRoot, transcriptGlob } from '../paths.js';
 import type { MirrorMeta } from '../recall/mirror-meta.js';
+import { incomingPath } from '../recall/mirror-reset.js';
 import { type HubVendor, validateRelPath } from './protocol.js';
 import { atomicWriteFile } from './runtime.js';
 
@@ -130,7 +131,8 @@ export interface AppendOk {
   ok: true;
   size: number;
   mtimeInt: number;
-  superseded?: string;
+  /** The bytes are part of a rewritten transcript that is not complete yet. */
+  incoming?: true;
 }
 export interface AppendFail {
   ok: false;
@@ -139,31 +141,42 @@ export interface AppendFail {
   reason: string;
 }
 
+/** The file that takes the next bytes: a rewritten transcript is collected
+ *  beside the mirror until it is complete (recall/mirror-reset.ts). */
+export function appendTarget(abs: string): string {
+  const incoming = incomingPath(abs);
+  return existsSync(incoming) ? incoming : abs;
+}
+
+export interface AppendOptions {
+  offset: number;
+  reset: boolean;
+  /** These are the last bytes the satellite has now. */
+  final: boolean;
+  now: Date;
+  /** Runs before a complete rewritten transcript takes the mirror's place. */
+  beforeSwap: (newFile: string, oldCopy: string | null) => void;
+}
+
 /**
- * Append semantics (§2.3), to be called INSIDE `withFileLock(abs)`:
- * reset → require offset 0, rename the existing file aside; stat; offset must
+ * Append semantics (§2.3), to be called INSIDE `withFileLock(abs)`: offset must
  * equal the current size (else 409 `{size}`); open `a`, write the whole body,
- * fsync, stat again.
+ * fsync, stat again. A reset requires offset 0 and begins a new file; with the
+ * last bytes the old mirror is kept aside and the new file takes its place.
  */
-export function appendMirrorBytes(
-  abs: string,
-  body: Buffer,
-  opts: { offset: number; reset: boolean; now: Date },
-): AppendOk | AppendFail {
+export function appendMirrorBytes(abs: string, body: Buffer, opts: AppendOptions): AppendOk | AppendFail {
   mkdirSync(dirname(abs), { recursive: true });
-  let superseded: string | undefined;
+  const incoming = incomingPath(abs);
   if (opts.reset) {
     if (opts.offset !== 0) return { ok: false, status: 400, reason: 'reset requires offset=0' };
-    if (existsSync(abs)) {
-      superseded = supersededPath(abs, opts.now);
-      renameSync(abs, superseded);
-    }
+    writeFileSync(incoming, '');
   }
+  const target = appendTarget(abs);
   let current = 0;
-  try { current = statSync(abs).size; } catch { current = 0; }
+  try { current = statSync(target).size; } catch { current = 0; }
   if (opts.offset !== current) return { ok: false, status: 409, size: current, reason: 'offset mismatch' };
 
-  const fd = openSync(abs, 'a');
+  const fd = openSync(target, 'a');
   try {
     let written = 0;
     while (written < body.length) {
@@ -173,8 +186,18 @@ export function appendMirrorBytes(
   } finally {
     closeSync(fd);
   }
-  const st = statSync(abs);
-  return { ok: true, size: st.size, mtimeInt: Math.floor(st.mtimeMs), ...(superseded ? { superseded } : {}) };
+  const st = statSync(target);
+  const ok: AppendOk = { ok: true, size: st.size, mtimeInt: Math.floor(st.mtimeMs) };
+  if (target === abs) return ok;
+  if (!opts.final) return { ...ok, incoming: true };
+  // The old copy gets a second name, so that the path is never without a file.
+  const oldCopy = existsSync(abs) ? supersededPath(abs, opts.now) : null;
+  if (oldCopy) {
+    try { linkSync(abs, oldCopy); } catch { copyFileSync(abs, oldCopy); }
+  }
+  opts.beforeSwap(incoming, oldCopy);
+  renameSync(incoming, abs);
+  return ok;
 }
 
 // ---------------------------------------------------------------------------

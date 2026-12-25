@@ -4,7 +4,9 @@ import type { TranscriptVendor } from './transcript-layout.js';
 import { getDb } from '../db.js';
 import { dbPath } from '../paths.js';
 import { ingestSessionMessages } from './message-ingest.js';
+import { isUnderRemoteRoot } from './mirror-meta.js';
 import { sessionIdFromPath } from './mtime-scan.js';
+import { mirrorSweepGuard } from '../hub/sweep.js';
 
 export async function repairMessages(): Promise<{ sessions: number; inserted: number; failed: number }> {
   const d = getDb(dbPath());
@@ -17,9 +19,13 @@ export async function repairMessages(): Promise<{ sessions: number; inserted: nu
   }
   const result = { sessions: paths.size, inserted: 0, failed: 0 };
   for (const [path, { sessionId, vendor }] of paths) {
-    const ingest = await ingestSessionMessages(sessionId, path, vendor);
-    if (ingest.error) result.failed++;
-    else result.inserted += ingest.chunksCreated;
+    try {
+      // Another machine's session with the same id: refused here as on every path.
+      if (isUnderRemoteRoot(path) && mirrorSweepGuard(path, vendor) !== null) continue;
+      const ingest = await ingestSessionMessages(sessionId, path, vendor);
+      if (ingest.error) result.failed++;
+      else result.inserted += ingest.chunksCreated;
+    } catch { result.failed++; }
   }
   return result;
 }

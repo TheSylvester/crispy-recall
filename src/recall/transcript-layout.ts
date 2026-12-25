@@ -17,6 +17,9 @@ interface Layout {
   pattern: string;
   cwdInTranscript: boolean;
   canonicalRoot?: boolean;
+  /** A message id is the place in the file: in a file that lost a part, the same
+   *  id is another message. */
+  positionalIds?: boolean;
   conversationId?: (path: string, mode?: 'linked') => string | undefined;
   strictRelPath?: (rel: string) => boolean;
   evidence?: {
@@ -30,7 +33,7 @@ interface Layout {
 /** Paths relative to each vendor's home or mirror, in scan order. */
 const definitions = {
   claude: { prefix: 'projects', pattern: '**/*.jsonl', cwdInTranscript: true },
-  codex: { prefix: 'sessions', pattern: '**/*.jsonl', cwdInTranscript: true },
+  codex: { prefix: 'sessions', pattern: '**/*.jsonl', cwdInTranscript: true, positionalIds: true },
   gemini: {
     prefix: 'brain', pattern: '*/.system_generated/logs/transcript_full.jsonl',
     cwdInTranscript: false, canonicalRoot: true, conversationId: geminiConversationId,

@@ -16,18 +16,19 @@ import { existsSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import { closeDb } from '../db.js';
-import { binDir } from '../paths.js';
+import { closeDb, getDb } from '../db.js';
+import { binDir, dbPath } from '../paths.js';
 import { isScanDue } from '../recall/background-scan.js';
 import { getBinaryPath, getModelPath } from '../recall/embedder.js';
 import { mergeMirrorMeta, readMirrorMeta } from '../recall/mirror-meta.js';
+import { markReset } from '../recall/mirror-reset.js';
 import type { ScanResult } from '../recall/mtime-scan.js';
 import {
   IngestQueue, runPushIngest, type PushIngestDeps, type PushIngestJob, type PushIngestOutcome,
 } from './ingest-queue.js';
 import { hashFilePrefix, headWindow, HEX64_RE } from './hash.js';
 import {
-  appendMirrorBytes, resolveMirrorPath, withFileLock, writeSidecar,
+  appendMirrorBytes, appendTarget, resolveMirrorPath, withFileLock, writeSidecar,
   type AppendFail, type AppendOk,
 } from './mirror.js';
 import {
@@ -300,8 +301,14 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
         hubLog(`path-rejected host=${host} endpoint=manifest reason=${resolved.reason}`);
         return sendJson(res, 400, { error: `path rejected: ${resolved.reason}` });
       }
+      const target = appendTarget(resolved.abs);
       let offset = 0;
-      try { offset = statSync(resolved.abs).size; } catch { offset = 0; }
+      try { offset = statSync(target).size; } catch { offset = 0; }
+      if (target !== resolved.abs && offset >= e['size']) {
+        // All bytes came, but the file did not take the mirror's place.
+        out.push({ path: e['path'], offset: 0, reset: true as const });
+        continue;
+      }
       // D1: the satellite's file may have been REWRITTEN IN PLACE under a
       // stable mtime (Codex Desktop 0.153.1 did exactly that), so a byte
       // offset alone cannot say the mirror is a prefix of it. Compare the
@@ -311,7 +318,7 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
       const head = typeof e['head'] === 'string' ? e['head'] : undefined;
       const window = headWindow(e['size']);
       if (head !== undefined && offset >= window && window > 0) {
-        const mine = hashFilePrefix(resolved.abs, window);
+        const mine = hashFilePrefix(target, window);
         if (mine !== null && mine !== head) {
           hubLog(`prefix-mismatch host=${host} vendor=${vendor} path=${resolved.rel} via=head`);
           out.push({ path: e['path'], offset: 0, reset: true as const });
@@ -374,17 +381,26 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
       // same prefix the satellite is resuming from. Only when the sizes
       // already agree — a size disagreement is the existing 409 `{size}`
       // recovery, and the satellite re-offers the file with a new offset.
+      const target = appendTarget(abs);
+      if (target !== abs && offset > 0 && meta.final && meta.prefix === undefined) {
+        // The file may have been rewritten again since its first part came. The
+        // satellite answers a size conflict with this part and a proof of all before.
+        return { ok: false, status: 409, size: statSync(target).size, reason: 'prefix required' };
+      }
       if (meta.prefix !== undefined && !meta.reset && offset > 0) {
         let current = -1;
-        try { current = statSync(abs).size; } catch { current = -1; }
+        try { current = statSync(target).size; } catch { current = -1; }
         if (current === offset) {
-          const mine = hashFilePrefix(abs, offset);
-          if (mine !== null && mine !== meta.prefix) {
+          const mine = hashFilePrefix(target, offset);
+          if (mine !== meta.prefix && (mine !== null || target !== abs)) {
             return { ok: false, status: 409, size: current, prefixMismatch: true, reason: 'prefix mismatch' };
           }
         }
       }
-      const r = appendMirrorBytes(abs, body.buf, { offset, reset: !!meta.reset, now: nowDate });
+      const r = appendMirrorBytes(abs, body.buf, {
+        offset, reset: !!meta.reset, final: !!meta.final, now: nowDate,
+        beforeSwap: (newFile, oldCopy) => markReset(getDb(dbPath()), abs, newFile, oldCopy),
+      });
       // M2: MERGE, never clobber. Chunk 2 of a session usually carries no
       // `cwd`/`key` at all (push.ts only re-peeks the head of the file), and
       // writing this append's meta verbatim would drop the key chunk 1
@@ -409,9 +425,9 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
     hubLog(`append host=${host} vendor=${vendor} path=${rel} offset=${offset} bytes=${body.buf.length} size=${result.size}${meta.reset ? ' reset' : ''}${meta.final ? ' final' : ''}`);
 
     const endsWithNewline = body.buf.length > 0 && body.buf[body.buf.length - 1] === 0x0a;
-    if (endsWithNewline || meta.final) {
+    if (!result.incoming && (endsWithNewline || meta.final)) {
       const job: PushIngestJob = {
-        host, vendor, rel, abs, mtimeInt: result.mtimeInt, size: result.size, meta, reset: !!meta.reset,
+        host, vendor, rel, abs, mtimeInt: result.mtimeInt, size: result.size, meta,
       };
       queue.enqueue(host, async () => { await runIngest(job, ingestDeps); });
     }
@@ -516,7 +532,7 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
           resolve(r);
         } catch (e) {
           hubLog(`sweep-failed reason=${reason} err=${(e as Error).message}`);
-          resolve({ scanned: 0, unchanged: 0, ingested: 0, refused: 0, failed: 1 });
+          resolve({ scanned: 0, unchanged: 0, ingested: 0, refused: 0, failed: 1, rows: 0 });
         }
       });
     });

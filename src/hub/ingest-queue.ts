@@ -32,8 +32,6 @@ export interface PushIngestJob {
   mtimeInt: number;
   size: number;
   meta: AppendMeta;
-  /** The request carried `reset` — the ONLY case that passes `force: true`. */
-  reset: boolean;
 }
 
 export interface PushIngestDeps {
@@ -84,8 +82,8 @@ export async function runPushIngest(job: PushIngestJob, deps: PushIngestDeps): P
   }
 
   // Collision check: stored provenance for the canonical id that points
-  // OUTSIDE this host's mirror is another machine's session. Refuse — with
-  // `force` a merge would DELETE the hub's rows for that session (S11).
+  // OUTSIDE this host's mirror is another machine's session. Refuse — after a
+  // reset a merge would DELETE the hub's rows for that session (S11).
   let existing: string | null;
   try {
     existing = findCollision(canonicalId, job.host);
@@ -99,7 +97,8 @@ export async function runPushIngest(job: PushIngestJob, deps: PushIngestDeps): P
     return 'refused';
   }
 
-  // 2c. Ingest with the vendor from the URL; force ONLY for a reset request.
+  // 2c. Ingest with the vendor from the URL. A pending reset of this mirror
+  //     replaces the session's rows (recall/mirror-reset.ts).
   //     A `path:` key the hub owns is upgraded first: a Windows satellite that
   //     works on a WSL repository saw the hub's own filesystem through a
   //     mount, so it could key only the path. The hub knows the repository.
@@ -113,7 +112,6 @@ export async function runPushIngest(job: PushIngestJob, deps: PushIngestDeps): P
       ...(job.meta.cwd !== undefined ? { projectId: job.meta.cwd } : {}),
       ...(key !== undefined ? { projectKey: key } : {}),
       ...(job.meta.hook !== undefined ? { hook: job.meta.hook } : {}),
-      force: job.reset,
     });
   } catch (e) {
     deps.log(`push-ingest-failed host=${job.host} path=${job.rel} err=${(e as Error).message}`);

@@ -133,9 +133,8 @@ export async function runFts5Catchup(opts?: { vendors?: TranscriptVendor[] }): P
     // home roots were enumerated first, so a satellite transcript whose id
     // already belongs to a local (or another host's) session is refused here
     // exactly as the push path and the sweep refuse it — never merged.
-    if (isUnderRemoteRoot(s.path) && mirrorSweepGuard(s.path, s.vendor) !== null) continue;
-
     try {
+      if (isUnderRemoteRoot(s.path) && mirrorSweepGuard(s.path, s.vendor) !== null) continue;
       const result = await ingestSessionMessages(s.sessionId, s.path, s.vendor);
       if (!result.skipped && !result.error) {
         indexed += result.chunksCreated;

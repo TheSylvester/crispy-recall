@@ -387,7 +387,8 @@ BACKFILL FLAGS (with 'recall backfill')
 REPAIR FLAGS (with 'recall repair')
   --fts            Rebuild the FTS5 index from the filtered view
   --vectors        Drop all embeddings; the next sweep re-embeds them
-  --full           Delete every indexed message and reingest from JSONL
+  --full           Read every transcript on disk again: add missing messages and
+                   correct those whose text differs. Deletes nothing
   --messages      Re-read indexed transcripts to repair order, fork history and missed tails.
   --rekey-codex    Run the one-time Codex message-id migration (full UUIDs).
                    Re-ingests the affected sessions, which drops their
@@ -1337,7 +1338,7 @@ async function runInstallerSubcommand(cmd: string): Promise<void> {
     }
     if (hasFlag('--fts')) { repairFts(); console.log('FTS5 index rebuilt.'); exit(0); }
     if (hasFlag('--vectors')) { repairVectors(); console.log('Vectors cleared — they re-embed on the next sweep.'); exit(0); }
-    if (hasFlag('--full')) { const r = await repairFull({ yes: hasFlag('--yes') }); exit(r.refused ? 1 : 0); }
+    if (hasFlag('--full')) { const r = await repairFull({ yes: hasFlag('--yes') }); exit(r.failed ? 1 : 0); }
     if (hasFlag('--rekey-projects')) {
       const { repairRekeyProjects } = await import('../installer/repair.js');
       const r = repairRekeyProjects({ force: hasFlag('--force') });

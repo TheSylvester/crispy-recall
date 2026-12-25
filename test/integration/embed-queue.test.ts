@@ -17,7 +17,7 @@ import { getUnembeddedMessages, loadEmbedInputs, type UnembeddedMessage } from '
 import { MAX_MESSAGE_ATTEMPTS, recordEmbedFailure, resetEmbedRetries } from '../../src/recall/embed-failures.js';
 import { EMBED_VERSION, buildEmbedText } from '../../src/recall/embed-config.js';
 import { pauseJob } from '../../src/recall/periodic.js';
-import { repairFull, repairVectors } from '../../src/installer/repair.js';
+import { repairVectors } from '../../src/installer/repair.js';
 
 const ALL = 1_000_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -135,11 +135,9 @@ describe('the queue finds what the full search finds', () => {
     expect(db().get('SELECT COUNT(*) AS n FROM embed_queue').n).toBe(0);
   });
 
-  it('after a full repair', async () => {
+  it('when its message is deleted', () => {
     insertMessages([message('s', 0, LONG)]);
-    vi.stubEnv('CLAUDE_CONFIG_DIR', join(home, 'claude'));
-    vi.stubEnv('CODEX_HOME', join(home, 'codex'));
-    try { await repairFull({ yes: true }); } finally { vi.unstubAllEnvs(); }
+    db().run("DELETE FROM messages WHERE session_id = 's'");
     expect(db().get('SELECT COUNT(*) AS n FROM embed_queue').n).toBe(0);
   });
 

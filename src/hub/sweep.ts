@@ -8,7 +8,7 @@
 
 import type { TranscriptVendor } from '../recall/transcript-layout.js';
 import { remoteRoot, transcriptGlob } from '../paths.js';
-import { mtimeScan, sessionIdFromPath, type ScanResult } from '../recall/mtime-scan.js';
+import { mtimeScan, sessionIdFromPath, type MtimeScanOptions, type ScanResult } from '../recall/mtime-scan.js';
 import { clearProjectKeyCache } from '../recall/project-key.js';
 import { classifySession } from '../recall/session-classifier.js';
 import { findCollision } from './ingest-queue.js';
@@ -56,7 +56,7 @@ export function mirrorSweepGuard(file: string, vendor: TranscriptVendor): string
   return `session-id collision with ${existing}`;
 }
 
-export async function runMirrorSweep(): Promise<ScanResult> {
+export async function runMirrorSweep(opts: Pick<MtimeScanOptions, 'correct'> = {}): Promise<ScanResult> {
   clearProjectKeyCache();
-  return mtimeScan({ roots: mirrorRoots(), guard: mirrorSweepGuard });
+  return mtimeScan({ ...opts, roots: mirrorRoots(), guard: mirrorSweepGuard });
 }

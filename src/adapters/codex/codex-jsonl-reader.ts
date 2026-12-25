@@ -71,8 +71,9 @@ function codexSessionsDir(): string {
  *
  * The greedy `.*-` consumes the timestamp prefix, leaving the UUID capture group.
  */
-/** Bound on the first-line (session_meta) read: 256 KB. */
-const META_READ_LIMIT = 256 * 1024;
+/** Bound on the first-line (session_meta) read. A line that is longer hides
+ *  that a rollout is a sub-agent, so the bound only stops a broken file. */
+const META_READ_LIMIT = 8 * 1024 * 1024;
 
 /** Chunk size for the bounded read-to-first-newline. */
 const META_CHUNK_SIZE = 8192;
@@ -166,7 +167,8 @@ export function listCodexSessionFiles(): Map<string, string> {
  * The first line is always a session_meta record.
  *
  * @param filepath - Absolute path to the .jsonl file
- * @returns CodexSessionMeta or null if the file can't be read or isn't valid
+ * @returns CodexSessionMeta, or null when the first line is no session_meta
+ * @throws when the file cannot be read: that says nothing about the session
  */
 export function extractCodexSessionMeta(
   filepath: string,
@@ -175,7 +177,7 @@ export function extractCodexSessionMeta(
 
   try {
     fd = fs.openSync(filepath, 'r');
-    // Read to the FIRST newline with a 256 KB bound, never a fixed 8 KB slab:
+    // Read to the FIRST newline with a bound, never a fixed 8 KB slab:
     // a session_meta line longer than the slab failed to parse, so the whole
     // meta (subagent source, git.repository_url) went invisible and child
     // rollouts leaked into the index as hot roots.
@@ -197,17 +199,20 @@ export function extractCodexSessionMeta(
       position += bytesRead;
     }
     if (chunks.length === 0) return null;
-    // A line that reaches the 256 KB bound without a terminator is refused
-    // (the old fixed-slab read refused it too, by failing to parse). A file
+    // A line that reaches the bound without a terminator is refused. A file
     // whose last line simply lacks a trailing newline is still accepted.
-    if (newlineIdx < 0 && !atEof) return null;
+    if (newlineIdx < 0 && !atEof) {
+      log({ level: 'warn', source: 'codex-jsonl-reader', summary: `First line over ${META_READ_LIMIT} bytes, session metadata not read: ${filepath}` });
+      return null;
+    }
     // Decode ONCE over the joined bytes: a per-chunk decode would turn a
     // multi-byte character straddling a chunk boundary into U+FFFD.
     const joined = Buffer.concat(chunks);
     const firstLine = (newlineIdx >= 0 ? joined.subarray(0, newlineIdx) : joined).toString('utf-8');
 
-    const record = JSON.parse(firstLine.trim()) as CodexJsonlEnvelope;
-    if (record.type !== 'session_meta') return null;
+    let record: CodexJsonlEnvelope;
+    try { record = JSON.parse(firstLine.trim()) as CodexJsonlEnvelope; } catch { return null; }
+    if (record?.type !== 'session_meta' || !record.payload) return null;
 
     const payload = record.payload;
     return {
@@ -219,8 +224,6 @@ export function extractCodexSessionMeta(
         ? { source: payload.source as Record<string, unknown> }
         : {}),
     };
-  } catch {
-    return null;
   } finally {
     if (fd !== null) {
       try {

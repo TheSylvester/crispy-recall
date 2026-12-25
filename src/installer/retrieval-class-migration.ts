@@ -233,7 +233,10 @@ function collectCodexEvidence(d: RecallDb): CodexEvidence {
   const roots = new Set<string>();
   for (const p of paths) {
     if (!existsSync(p)) continue;
-    const meta = extractCodexSessionMeta(p);
+    let meta;
+    try { meta = extractCodexSessionMeta(p); } catch (e) {
+      log({ source: 'installer/retrieval-migration', level: 'warn', summary: `cannot read ${p} — leaving session hot: ${(e as Error).message}` });
+    }
     if (!meta?.id) continue;
     const sub = parseSubagentSource(meta.source, p);
     if (sub.malformed) {

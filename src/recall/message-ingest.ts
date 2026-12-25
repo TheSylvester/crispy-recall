@@ -37,6 +37,7 @@ import {
   hasSessionMessages,
   insertMessageVectors,
 } from './message-store.js';
+import { fileIdentity, pendingReset, readsNewFile, type MirrorRead } from './mirror-reset.js';
 import type {
   MessageRecord, MessageVectorRecord, SessionAliasRecord, SessionProvenanceRecord,
 } from './message-store.js';
@@ -82,6 +83,8 @@ export interface IngestOptions {
    *  `null` stores NULL explicitly. */
   projectKey?: string | null;
   force?: boolean;
+  /** Full repair: also correct stored messages whose text differs. */
+  correct?: boolean;
   verbose?: boolean;
   /** Hook-supplied classification evidence (Stop/SubagentStop payload). */
   hook?: HookContext;
@@ -191,6 +194,23 @@ export function queryLocalEvidence(path: string, sql: string, id: string) {
   } finally { db.close(); }
 }
 
+/** After a reset: every message id that the old copies of the mirror gave. */
+function idsOfOldCopies(mirror: MirrorRead, vendor: TranscriptVendor, canonicalId: string): string[] {
+  if (!readsNewFile(mirror)) return [];
+  return mirror.reset!.old.flatMap((copy) => {
+    try {
+      return loadTranscriptEntries(copy, vendor, canonicalId).flatMap(e => e.uuid ? [e.uuid] : []);
+    } catch (err) {
+      log({ source: 'recall:ingest', level: 'warn', summary: `Old copy of a rewritten transcript cannot be read, its messages stay: ${copy}: ${(err as Error).message}` });
+      return [];
+    }
+  });
+}
+
+function loadFailure(sessionId: string, err: unknown): IngestResult {
+  return { sessionId, chunksCreated: 0, skipped: false, error: `Failed to load session: ${err instanceof Error ? err.message : String(err)}` };
+}
+
 /**
  * Ingest a session's messages into the message-level recall index.
  *
@@ -219,17 +239,26 @@ export async function ingestSessionMessages(
   //    ingesting one child under two identities would insert it twice).
   const layout = layouts[vendor];
   const mirrored = isUnderRemoteRoot(transcriptPath);
+  // Before the transcript is read: a reset may put another file in its place.
+  const mirror = mirrored
+    ? { path: transcriptPath, identity: fileIdentity(transcriptPath), reset: pendingReset(getDb(dbPath()), transcriptPath) }
+    : undefined;
   const sidecar = mirrored ? readMirrorMeta(transcriptPath) : null;
-  const hook = options?.hook ?? (layout.evidence ? sidecar?.hook : undefined);
+  const hook = options?.hook ?? sidecar?.hook;
   // Mirrors carry their own evidence. Never consult a hub-local summary.
   const evidence = mirrored ? sidecar : options?.evidence ?? layout.evidence?.read(transcriptPath, sessionId, queryLocalEvidence);
-  const classification = classifySession({
-    parentEvidence: layout.evidence ? evidence?.parent : undefined,
-    sessionId,
-    transcriptPath,
-    vendor,
-    hook,
-  });
+  let classification;
+  try {
+    classification = classifySession({
+      parentEvidence: layout.evidence ? evidence?.parent : undefined,
+      sessionId,
+      transcriptPath,
+      vendor,
+      hook,
+    });
+  } catch (err) {
+    return loadFailure(sessionId, err);
+  }
   if (classification.unresolvable) {
     return {
       sessionId,
@@ -256,29 +285,29 @@ export async function ingestSessionMessages(
     source: options?.hook?.agentId === aliasId ? 'hook-agent-id' : 'ingest-request-id',
   }));
 
+  // A transcript without messages still replaces the rows of a session after a
+  // force or a reset. Else stale hot rows and vectors would stay.
+  const storeNothing = (): IngestResult => {
+    const nothing = { sessionId: canonicalId, chunksCreated: 0, retrievalClass };
+    if (!options?.force && !(mirror && readsNewFile(mirror))) return { ...nothing, skipped: true };
+    try {
+      insertMessages([], { ...(options?.force ? { replaceSessionId: canonicalId } : {}), ...(mirror ? { mirror: { ...mirror, oldIds: idsOfOldCopies(mirror, vendor, canonicalId) } } : {}), provenance, aliases });
+      return { ...nothing, skipped: true };
+    } catch (err) {
+      return { ...nothing, skipped: false, error: `DB insert failed: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  };
+
   // 2. Load entries via vendor-dispatched reader on the given transcript path
   let rawEntries: TranscriptEntry[];
   try {
     rawEntries = loadTranscriptEntries(transcriptPath, vendor, canonicalId);
   } catch (err) {
-    return {
-      sessionId: canonicalId,
-      chunksCreated: 0,
-      skipped: false,
-      error: `Failed to load session: ${err instanceof Error ? err.message : String(err)}`,
-      retrievalClass,
-    };
+    return { ...loadFailure(canonicalId, err), retrievalClass };
   }
 
   if (rawEntries.length === 0) {
-    // A force re-ingest of a now-empty transcript must still clear the old
-    // rows — an early return here would strand stale hot rows and vectors.
-    if (options?.force) {
-      try {
-        insertMessages([], { replaceSessionId: canonicalId, provenance, aliases });
-      } catch { /* best-effort clear */ }
-    }
-    return { sessionId: canonicalId, chunksCreated: 0, skipped: true, retrievalClass };
+    return storeNothing();
   }
 
   // 3. Resolve project_id. The Stop hook passes the session cwd explicitly;
@@ -340,10 +369,11 @@ export async function ingestSessionMessages(
     const text = extractEntryText(entry);
     if (!text) continue;
 
-    // Use conversation time from the entry when available, fall back to ingest time
-    const createdAt = entry.timestamp
-      ? new Date(entry.timestamp).getTime()
-      : Date.now();
+    // Conversation time from the entry. Without a readable one, that of the
+    // message before it, else now. Never NaN: SQLite stores that as NULL, and
+    // INSERT OR IGNORE then drops the message without a word.
+    const time = entry.timestamp ? new Date(entry.timestamp).getTime() : NaN;
+    const createdAt = Number.isNaN(time) ? records.at(-1)?.created_at ?? Date.now() : time;
 
     records.push({
       message_id: entry.uuid,
@@ -359,12 +389,7 @@ export async function ingestSessionMessages(
   }
 
   if (records.length === 0) {
-    if (options?.force) {
-      try {
-        insertMessages([], { replaceSessionId: canonicalId, provenance, aliases });
-      } catch { /* best-effort clear */ }
-    }
-    return { sessionId: canonicalId, chunksCreated: 0, skipped: true, retrievalClass };
+    return storeNothing();
   }
 
   // 6 & 7. Batch insert messages + provenance/aliases in ONE transaction.
@@ -377,6 +402,8 @@ export async function ingestSessionMessages(
     inserted = insertMessages(records, {
       sourceMessageIds: topLevel.flatMap(e => e.uuid ? [e.uuid] : []),
       ...(options?.force ? { replaceSessionId: canonicalId } : {}),
+      ...(options?.correct ? { correct: true } : {}),
+      ...(mirror ? { mirror: { ...mirror, oldIds: idsOfOldCopies(mirror, vendor, canonicalId) } } : {}),
       provenance,
       aliases,
       // Same identity this chunk's own rows get; back-fills the session's
