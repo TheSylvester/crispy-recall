@@ -16,7 +16,7 @@ import {
 import { getUnembeddedMessages, loadEmbedInputs, type UnembeddedMessage } from '../../src/recall/embed-queue.js';
 import { MAX_MESSAGE_ATTEMPTS, recordEmbedFailure, resetEmbedRetries } from '../../src/recall/embed-failures.js';
 import { EMBED_VERSION, buildEmbedText } from '../../src/recall/embed-config.js';
-import { markRun } from '../../src/recall/periodic.js';
+import { pauseJob } from '../../src/recall/periodic.js';
 import { repairFull, repairVectors } from '../../src/installer/repair.js';
 
 const ALL = 1_000_000;
@@ -82,7 +82,7 @@ const asAgent = (sessionId: string) => ({
 });
 
 /** Declare the full check done, so that a hole in the queue cannot hide behind it. */
-const withoutFullCheck = () => markRun(db(), FULL_CHECK_JOB);
+const withoutFullCheck = () => pauseJob(db(), FULL_CHECK_JOB, DAY_MS);
 
 describe('the queue finds what the full search finds', () => {
   it('after any order of writes', () => {
@@ -159,16 +159,35 @@ describe('the queue finds what the full search finds', () => {
     expect(queuedIds()).toEqual(['s-0', 's-1']);
   });
 
-  it('finds what waits behind rows that a blocked clean-up cannot remove', () => {
+  /** 250 messages, newer than s-0, that 0.5.2 has embedded: their queue rows stay. */
+  function queueRowsOfAnOlderRelease(): void {
     withoutFullCheck();
     insertMessages([message('s', 0, LONG)]);
-    insertMessages(Array.from({ length: 5 }, (_, i) => message('gone', 10 + i, LONG)));
-    insertMessages([], asAgent('gone')); // newer than s-0, and still queued
+    insertMessages(Array.from({ length: 250 }, (_, i) => message('old', 10 + i, LONG, { created_at: 5000 + (i >> 2) })));
+    db().exec('BEGIN');
+    for (let i = 0; i < 250; i++) writeVectorDirectly(`old-${10 + i}`, EMBED_VERSION);
+    db().exec('COMMIT');
+  }
+
+  it('finds what waits behind the rows that an older release left', () => {
+    queueRowsOfAnOlderRelease();
+    const d = db();
+    const all = d.all;
+    let reads = 0;
+    d.all = (sql, params) => { reads++; return all(sql, params); };
+    try { expect(getUnembeddedMessages(1).map(m => m.message_id)).toEqual(['s-0']); } finally { d.all = all; }
+    expect(reads).toBeLessThan(6); // pages, not one read per row
+    expect(db().get('SELECT COUNT(*) AS n FROM embed_queue').n).toBe(1);
+  });
+
+  it('and while another writer blocks their clean-up', () => {
+    queueRowsOfAnOlderRelease();
     const other = new Database(dbPath());
     try {
       other.exec('BEGIN IMMEDIATE');
       db().exec('PRAGMA busy_timeout = 20');
       expect(getUnembeddedMessages(1).map(m => m.message_id)).toEqual(['s-0']);
+      expect(db().get('SELECT COUNT(*) AS n FROM embed_queue').n).toBe(251);
     } finally { other.close(); }
   });
 
@@ -188,9 +207,9 @@ describe('the queue finds what the full search finds', () => {
       return all(sql, params);
     };
     try { expect(getUnembeddedMessages(80)).toHaveLength(2); } finally { d.all = all; }
-    expect(plans).toContain('SCAN q USING COVERING INDEX idx_embed_queue_created_at');
+    expect(plans.join('\n')).toMatch(/SEARCH q USING COVERING INDEX idx_embed_queue_created_at/);
     expect(plans.filter(p => /^SCAN (m|mv|p|messages|message_vectors)\b/.test(p))).toEqual([]);
-    expect(plans.join('\n')).not.toMatch(/USE TEMP B-TREE FOR ORDER BY\n.*SCAN q/);
+    expect(plans.join('\n').split('idx_embed_queue_created_at')[0]).not.toContain('TEMP B-TREE');
   });
 });
 
@@ -204,11 +223,11 @@ describe('a message that changes while the embedder works on it', () => {
     const [old] = getUnembeddedMessages(1);
     insertMessages([message('s', 0, `${LONG} Rewritten.`)], { replaceSessionId: 's' });
 
-    insertMessageVectors([embedded(old!)]);
+    expect(insertMessageVectors([embedded(old!)])).toBe(0);
     expect(hasVector('s-0')).toBe(false);
     const [now] = getUnembeddedMessages(1);
     expect(now!.embed_text).toBe(`${LONG} Rewritten.`);
-    insertMessageVectors([embedded(now!)]);
+    expect(insertMessageVectors([embedded(now!)])).toBe(1);
     expect(hasVector('s-0')).toBe(true);
     expect(queuedIds()).toEqual([]);
   });
@@ -238,7 +257,7 @@ describe('the full check', () => {
   /** A database as 0.5.2 leaves it: no queue, no triggers, no marker. */
   function removeQueue(): void {
     db().exec(`DROP TRIGGER embed_queue_message_ai; DROP TRIGGER embed_queue_message_au; DROP TRIGGER embed_queue_vector_ad;
-               DROP TABLE embed_queue; DELETE FROM schema_meta WHERE key LIKE 'last_run:%'`);
+               DROP TABLE embed_queue; DELETE FROM schema_meta WHERE key LIKE 'next_run:%'`);
   }
 
   it('fills the queue of an older database, stale vectors included', () => {
@@ -270,7 +289,7 @@ describe('the full check', () => {
 
   it('runs for a new embed version, whatever the last version did', () => {
     insertMessages([message('s', 0, LONG)]);
-    markRun(db(), `embed_queue_check_v${EMBED_VERSION - 1}`);
+    pauseJob(db(), `embed_queue_check_v${EMBED_VERSION - 1}`, DAY_MS);
     db().run('DELETE FROM embed_queue');
     expect(queuedIds()).toEqual(['s-0']);
   });

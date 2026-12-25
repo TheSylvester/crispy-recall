@@ -759,9 +759,11 @@ export interface MessageVectorRecord {
  * INPUT-GUARDED too, for the same window: a forced re-ingest can replace the
  * text, or a late turn the context, while the embedder works on the old one.
  * That vector is refused and the message stays queued with its new input.
+ *
+ * @returns Number of vectors that were not refused.
  */
-export function insertMessageVectors(records: MessageVectorRecord[]): void {
-  if (records.length === 0) return;
+export function insertMessageVectors(records: MessageVectorRecord[]): number {
+  if (records.length === 0) return 0;
 
   ensureDir();
   const d = db();
@@ -793,6 +795,7 @@ export function insertMessageVectors(records: MessageVectorRecord[]): void {
     }
     dequeueEmbedded(d, valid.map(r => r.messageId));
     d.exec('COMMIT');
+    return valid.length;
   } catch (e) {
     d.exec('ROLLBACK');
     throw e;

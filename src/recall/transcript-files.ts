@@ -6,7 +6,8 @@
  * It keeps glob's rules, because its paths are the watermark keys: a wildcard
  * passes over names that start with a dot, an unreadable folder counts as
  * empty, and `**` ends at a linked folder — only what lies directly in that
- * folder still matches, so a link cycle is no trap.
+ * folder still matches, so a link cycle is no trap. Letter case counts except on
+ * macOS and Windows.
  *
  * @module recall/transcript-files
  */
@@ -36,19 +37,25 @@ function walk(dir: string, segments: string[], files: string[]): void {
 
   let entries: Dirent[];
   try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  const folders: Array<[path: string, segments: string[]]> = [];
   for (const entry of entries) {
     if (entry.name.startsWith('.')) continue;
     const path = join(dir, entry.name);
     const isFolder = entry.isDirectory();
     const isLink = entry.isSymbolicLink();
-    if (entry.name.endsWith(name.slice(1))) {
+    if (foldCase(entry.name).endsWith(name.slice(1))) {
       if (below.length === 0) { if (!isFolder) files.push(path); }
-      else if (isFolder || isLink) walk(path, below, files);
+      else if (isFolder || isLink) folders.push([path, below]);
     }
-    if (globstar && isFolder) walk(path, segments, files);
-    if (globstar && isLink) walk(path, segments.slice(1), files);
+    if (globstar && isFolder) folders.push([path, segments]);
+    if (globstar && isLink) folders.push([path, segments.slice(1)]);
   }
+  // The files of a folder first, then what lies deeper.
+  for (const [path, rest] of folders) walk(path, rest, files);
 }
+
+const foldCase = (name: string): string =>
+  process.platform === 'darwin' || process.platform === 'win32' ? name.toLowerCase() : name;
 
 function isFile(path: string): boolean {
   try { return !lstatSync(path).isDirectory(); } catch { return false; }

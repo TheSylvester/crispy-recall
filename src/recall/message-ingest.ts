@@ -531,8 +531,7 @@ export async function embedSessionMessages(
   const records = await embedRowsResilient(messages);
 
   // Insert
-  insertMessageVectors(records);
-  return records.length;
+  return insertMessageVectors(records);
 }
 
 /**
@@ -558,6 +557,5 @@ export async function embedMessageBatch(messages: UnembeddedMessage[]): Promise<
   // truncation no longer 500s the whole batch (and stalls the backfill).
   const records = await embedRowsResilient(embeddable);
 
-  insertMessageVectors(records);
-  return records.length;
+  return insertMessageVectors(records);
 }

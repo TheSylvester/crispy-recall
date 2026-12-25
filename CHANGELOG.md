@@ -9,8 +9,9 @@
   older version fills its queue by itself, in the background, on the first
   run. A full search stays as a daily check.
 - The background scan for text that no Stop hook has brought, such as turns
-  that still run, comes about every 20 seconds while turns end, and at least
-  every 30 seconds on a hub. A Stop hook that failed gets a scan at once.
+  that still run, takes at most a tenth of the time and comes at least every
+  30 seconds or so on a hub, also while no turn ends. A Stop hook that failed
+  gets a scan at once.
 - A message that is replaced while its vector is computed gets a vector of its
   new text.
 

@@ -24,7 +24,7 @@ import { log } from '../log.js';
 import { dbPath } from '../paths.js';
 import { EMBED_VERSION, ENRICH_MAX_CHARS, buildEmbedText } from './embed-config.js';
 import { exhaustedEmbedMessageIds } from './embed-failures.js';
-import { isDue, markRun } from './periodic.js';
+import { isDue, pauseJob } from './periodic.js';
 
 /** Floor for embedding a message by its OWN length. A short message below this is
  *  embedded ONLY if it is ENRICHABLE — i.e. it has a preceding turn whose context
@@ -54,6 +54,8 @@ export const NEEDS_VECTOR_SQL = `(
 /** Per version, so a new EMBED_VERSION makes the check due at once. */
 const FULL_CHECK_JOB = `embed_queue_check_v${EMBED_VERSION}`;
 const FULL_CHECK_EVERY_MS = 24 * 60 * 60 * 1000;
+/** Queue rows read at once, also for a caller that wants only one message. */
+const MIN_PAGE = 100;
 /** Rows examined per statement of the full check. */
 const FULL_CHECK_CHUNK = 5_000;
 
@@ -113,30 +115,33 @@ export function getUnembeddedMessages(limit: number): UnembeddedMessage[] {
 }
 
 function readQueue(limit: number): UnembeddedMessage[] {
-  const exhausted = exhaustedEmbedMessageIds();
-  const unneeded: string[] = [];
-  let page: Array<{ message_id: string; needs_vector: number | null }>;
-  let waiting: UnembeddedMessage[];
-  do {
+  const exhausted = JSON.stringify(exhaustedEmbedMessageIds());
+  let cursor: [number, string] = [Number.MAX_SAFE_INTEGER, ''];
+  let mayDrop = true;
+  for (;;) {
     // LEFT JOIN: a queue row whose message is gone must be seen to be dropped.
-    page = db().all(
-      `SELECT q.message_id, ${NEEDS_VECTOR_SQL} AS needs_vector
+    const page = db().all(
+      `SELECT q.message_id, q.created_at, ${NEEDS_VECTOR_SQL} AS needs_vector
        FROM embed_queue q LEFT JOIN messages m ON m.message_id = q.message_id
-       WHERE q.message_id NOT IN (SELECT value FROM json_each(?))
-       ORDER BY q.created_at DESC
+       WHERE (q.created_at, q.message_id) < (?, ?)
+         AND q.message_id NOT IN (SELECT value FROM json_each(?))
+       ORDER BY q.created_at DESC, q.message_id DESC
        LIMIT ?`,
-      [JSON.stringify([...exhausted, ...unneeded]), limit],
-    ) as typeof page;
-    unneeded.push(...page.filter(r => !r.needs_vector).map(r => r.message_id));
-    waiting = loadEmbedInputs(page.filter(r => r.needs_vector).map(r => r.message_id));
-  } while (waiting.length === 0 && page.length > 0);
+      [...cursor, exhausted, Math.max(limit, MIN_PAGE)],
+    ) as Array<{ message_id: string; created_at: number; needs_vector: number | null }>;
+    const last = page.at(-1);
+    if (!last) return [];
+    cursor = [last.created_at, last.message_id];
 
-  if (unneeded.length > 0) {
-    // Only housekeeping: a busy database must not cost the messages found
-    // above, and what stays is passed over again by the next read.
-    try { dropUnneeded(unneeded); } catch { /* next time */ }
+    const unneeded = page.filter(r => !r.needs_vector).map(r => r.message_id);
+    if (unneeded.length > 0 && mayDrop) {
+      // Only housekeeping: a busy database must not hide what waits behind
+      // these rows, and what stays is passed over again by the next read.
+      try { dropUnneeded(unneeded); } catch { mayDrop = false; }
+    }
+    const waiting = loadEmbedInputs(page.filter(r => r.needs_vector).slice(0, limit).map(r => r.message_id));
+    if (waiting.length > 0) return waiting;
   }
-  return waiting;
 }
 
 /**
@@ -213,6 +218,6 @@ function runFullCheck(): void {
       [JSON.stringify(found.map(r => r.message_id))],
     );
   }
-  markRun(d, FULL_CHECK_JOB);
+  pauseJob(d, FULL_CHECK_JOB, FULL_CHECK_EVERY_MS);
   log({ source: 'recall:embed-queue', level: 'info', summary: `full check: ${missing} waiting messages were not in the queue` });
 }

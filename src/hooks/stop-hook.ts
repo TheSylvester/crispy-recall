@@ -18,7 +18,7 @@ import { getDb } from "../db.js";
 import { binDir, dbPath, logsDir } from "../paths.js";
 import { geminiConversationId, type TranscriptVendor } from "../recall/transcript-layout.js";
 import { rootedTranscript, codexRoot, geminiRoot } from "../recall/transcript-roots.js";
-import { requestScan } from "../recall/scan-request.js";
+import { requestScan } from "../recall/background-scan.js";
 import { appendFileSync, mkdirSync, writeSync } from "fs";
 import { spawn } from "child_process";
 import { join } from "path";

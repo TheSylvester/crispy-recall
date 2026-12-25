@@ -18,6 +18,7 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { closeDb } from '../db.js';
 import { binDir } from '../paths.js';
+import { isScanDue } from '../recall/background-scan.js';
 import { getBinaryPath, getModelPath } from '../recall/embedder.js';
 import { mergeMirrorMeta, readMirrorMeta } from '../recall/mirror-meta.js';
 import type { ScanResult } from '../recall/mtime-scan.js';
@@ -114,8 +115,8 @@ export interface HubServerOptions {
   runIngest?: (job: PushIngestJob, deps: PushIngestDeps) => Promise<PushIngestOutcome>;
   /** Test seam: replaces the detached embed-pending spawn. */
   spawnEmbed?: (canonicalId?: string) => void;
-  /** embed-pending interval; null disables it (tests). */
-  embedTickMs?: number | null;
+  /** SCAN_LOOK_MS override; null disables the timer (tests). */
+  scanLookMs?: number | null;
   /** Install SIGINT/SIGTERM/SIGUSR1 handlers (the CLI does; tests do not). */
   installSignalHandlers?: boolean;
   /** `process.exit(0)` after a signal-driven shutdown (the CLI does). */
@@ -134,12 +135,13 @@ export interface HubServerOptions {
  */
 export const HUB_REQUEST_TIMEOUT_MS = 300_000;
 /**
- * How often the daemon starts embed-pending by itself. That run scans this
- * machine's own transcripts, which a satellite's query does not (`--no-catchup`),
- * and takes messages nobody came for: a Stop hook that died before it started
- * its child, a sweep that ingested. Nothing else runs while no turn ends.
+ * How often the daemon looks whether a background scan of this machine's own
+ * transcripts is due, to start embed-pending for it. Nothing else starts one
+ * while no turn ends, and a satellite's query does not scan (`--no-catchup`).
+ * The same run takes messages nobody came for: a Stop hook that died before it
+ * started its child, a sweep that ingested.
  */
-const EMBED_TICK_MS = 30_000;
+const SCAN_LOOK_MS = 5_000;
 
 export interface HubHandle {
   server: Server;
@@ -223,7 +225,11 @@ function defaultSpawnEmbed(canonicalId?: string): void {
   // No pre-spawn close: the daemon holds a LIVE connection for its whole
   // lifetime, and that connection's shared DMS lock denies the child the
   // exclusive lock a wal-index reset needs (db.ts closeDbBeforeChildSpawn).
-  spawn(process.execPath, canonicalId ? [child, canonicalId] : [child], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  spawn(process.execPath, canonicalId ? [child, canonicalId] : [child], { detached: true, stdio: 'ignore', windowsHide: true })
+    // Out of processes or file handles: an event, not a throw, and without a
+    // listener it ends the daemon.
+    .on('error', (e) => hubLog(`embed-spawn-failed err=${e.message}`))
+    .unref();
 }
 
 export async function startHubServer(opts: HubServerOptions): Promise<HubHandle> {
@@ -498,7 +504,7 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
   // ---- lifecycle ---------------------------------------------------------------
 
   let sweepTimer: NodeJS.Timeout | null = null;
-  let embedTimer: NodeJS.Timeout | null = null;
+  let scanTimer: NodeJS.Timeout | null = null;
   let stopping = false;
 
   function enqueueSweep(reason: string): Promise<ScanResult> {
@@ -520,7 +526,7 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
     if (stopping) return;
     stopping = true;
     if (sweepTimer) { clearInterval(sweepTimer); sweepTimer = null; }
-    if (embedTimer) { clearInterval(embedTimer); embedTimer = null; }
+    if (scanTimer) { clearInterval(scanTimer); scanTimer = null; }
     await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); });
     await queue.idle(10_000);
     try { closeDb(); } catch { /* ignore */ }
@@ -557,10 +563,10 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
     sweepTimer = setInterval(() => { void enqueueSweep('timer'); }, interval);
     sweepTimer.unref();
   }
-  const embedTick = opts.embedTickMs === undefined ? EMBED_TICK_MS : opts.embedTickMs;
-  if (embedTick !== null) {
-    embedTimer = setInterval(() => { try { spawnEmbed(); } catch { /* best-effort */ } }, embedTick);
-    embedTimer.unref();
+  const scanLook = opts.scanLookMs === undefined ? SCAN_LOOK_MS : opts.scanLookMs;
+  if (scanLook !== null) {
+    scanTimer = setInterval(() => { try { if (isScanDue()) spawnEmbed(); } catch { /* best-effort */ } }, scanLook);
+    scanTimer.unref();
   }
 
   return {

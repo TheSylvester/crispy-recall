@@ -30,6 +30,7 @@ import { runPushIngest, type PushIngestDeps, type PushIngestJob } from '../../sr
 import { mirrorFilePath, mirrorRoots, mirrorVendorRoot, writeSidecar } from '../../src/hub/mirror.js';
 import { metaToSidecar } from '../../src/hub/protocol.js';
 import { runMirrorSweep } from '../../src/hub/sweep.js';
+import { pauseJob } from '../../src/recall/periodic.js';
 import { startHubServer } from '../../src/hub/server.js';
 import { issueHubToken } from '../../src/hub/tokens.js';
 import { repairFull } from '../../src/installer/repair.js';
@@ -440,14 +441,21 @@ describe.skipIf(win32)('in-process daemon: collision through the wire increments
   }, 20_000);
 });
 
-describe.skipIf(win32)('the daemon starts the embedder by itself', () => {
-  it('for messages that no push or Stop hook came for', async () => {
+describe.skipIf(win32)('the daemon starts embed-pending by itself', () => {
+  it('when a background scan is due, and only then', async () => {
     const started: unknown[][] = [];
-    const h = await startHubServer({ bind: '127.0.0.1', port: 0, sweepMs: null, startupSweep: false, embedTickMs: 20, spawnEmbed: (...args) => { started.push(args); } });
-    try { await vi.waitFor(() => expect(started.length).toBeGreaterThan(1), 5_000); } finally { await h.stop(); }
-    expect(started[0]).toEqual([]);
+    pauseJob(getDb(dbPath()), 't2_scan', 30_000);
+    const h = await startHubServer({ bind: '127.0.0.1', port: 0, sweepMs: null, startupSweep: false, scanLookMs: 20, spawnEmbed: (...args) => { started.push(args); } });
+    const settle = () => new Promise(resolve => setTimeout(resolve, 100));
+    try {
+      await settle();
+      expect(started).toEqual([]);
+      pauseJob(getDb(dbPath()), 't2_scan', 0);
+      await vi.waitFor(() => expect(started.length).toBeGreaterThan(0), 5_000);
+      expect(started[0]).toEqual([]);
+    } finally { await h.stop(); }
     const after = started.length;
-    await new Promise(resolve => setTimeout(resolve, 60));
+    await settle();
     expect(started.length).toBe(after);
   }, 20_000);
 });

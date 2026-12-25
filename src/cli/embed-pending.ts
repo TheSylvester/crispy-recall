@@ -14,53 +14,47 @@
  * moment comes while agents keep working, and that nobody is left behind:
  *   - Each round reads only the queue. (A round that searched all messages took
  *     a minute at 1M messages, and new ones arrived in every one of them.)
- *   - Each run includes a T2 scan: an mtimeScan() pass that ingests what no Stop
- *     hook has brought, above all the text of turns that still run. A scan reads
- *     every transcript that changed from its start, so scans are at least 20
- *     seconds apart. A run that comes sooner stays for its scan, and embeds
- *     meanwhile what the children that saw the lock left to it. A hook that
- *     failed to ingest its turn asks for a scan at once (recall/scan-request.ts).
+ *   - The T2 scan runs between two rounds, but only when one is due
+ *     (recall/background-scan.ts).
  *   - After the lock is free, one more look at the queue
  *     (recall/embed-tenure.ts).
  *
  * @module cli/embed-pending
  */
 import { mkdirSync } from "node:fs";
-import { setTimeout as delay } from "node:timers/promises";
-import { getDb } from "../db.js";
-import { dbPath, runDir } from "../paths.js";
+import { runDir } from "../paths.js";
+import { scanIfDue, scanRequested } from "../recall/background-scan.js";
 import { embedSessionMessages, embedMessageBatch } from "../recall/message-ingest.js";
 import { getUnembeddedMessages } from "../recall/embed-queue.js";
 import { disposeEmbedder } from "../recall/embedder.js";
 import { releaseEmbedLock } from "../recall/embed-lock.js";
 import { withEmbedLock } from "../recall/embed-tenure.js";
-import { mtimeScan } from "../recall/mtime-scan.js";
-import { markRun, msUntilDue } from "../recall/periodic.js";
-import { scanRequested, takeScanRequest } from "../recall/scan-request.js";
 
 const CATCHUP_BATCH_SIZE = 80;
 const MAX_CONSECUTIVE_FAILURES = 3;
-const T2_SCAN_JOB = "t2_scan";
-const T2_SCAN_EVERY_MS = 20 * 1000;
-/** How often a run that waits for its scan looks at the queue. */
-const QUEUE_LOOK_MS = 1000;
 
 /**
- * Embed what waits, newest first, until nothing does. Returns false when it
- * gave up instead: the embedder or the database keeps failing.
+ * Embed what waits, newest first, until nothing does and no scan is due.
+ * Returns false when it gave up instead: the embedder or the database keeps
+ * failing.
  */
 async function drain(): Promise<boolean> {
   let consecutiveFailures = 0;
   let rounds = 0;
   while (consecutiveFailures < MAX_CONSECUTIVE_FAILURES && rounds++ < 10_000) {
+    let idle = false;
     try {
       const batch = getUnembeddedMessages(CATCHUP_BATCH_SIZE);
-      if (batch.length === 0) return true;
-      const embedded = await embedMessageBatch(batch);
-      consecutiveFailures = embedded === 0 ? consecutiveFailures + 1 : 0;
+      idle = batch.length === 0;
+      if (!idle) consecutiveFailures = await embedMessageBatch(batch) === 0 ? consecutiveFailures + 1 : 0;
     } catch {
       consecutiveFailures++;
     }
+    // After the round: the turn that started this run gets its vector first.
+    // Neither a failed scan nor a broken embedder may stop the other.
+    let scanned = false;
+    try { scanned = await scanIfDue(); } catch { /* it pauses, then it is due again */ }
+    if (idle && !scanned) return true;
   }
   return false;
 }
@@ -88,17 +82,6 @@ async function drain(): Promise<boolean> {
       try { await embedSessionMessages(sessionId); } catch { /* the drain retries it */ }
     }
     drained = await drain();
-
-    const db = getDb(dbPath());
-    let left: number;
-    while (!scanRequested() && (left = msUntilDue(db, T2_SCAN_JOB, T2_SCAN_EVERY_MS)) > 0) {
-      await delay(Math.min(left, QUEUE_LOOK_MS));
-      if (drained) drained = await drain();
-    }
-    takeScanRequest(); // before the scan: a request that arrives during it stays
-    const { ingested } = await mtimeScan();
-    markRun(db, T2_SCAN_JOB);
-    if (drained || ingested > 0) drained = await drain();
   }, () => scanRequested() || (drained && getUnembeddedMessages(1).length > 0));
 })().catch(() => {
   // A throw that escapes (e.g. a pending-migration fail-closed DB open) must

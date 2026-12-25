@@ -58,8 +58,6 @@ function seedMessages(dbFile: string, sessions: string[], perSession: number): s
     db.exec('ROLLBACK');
     throw e;
   }
-  // The run stays until its scan is due; do not wait for that here.
-  db.run("DELETE FROM schema_meta WHERE key = 'last_run:t2_scan'");
   _resetDb();
   return ids;
 }
