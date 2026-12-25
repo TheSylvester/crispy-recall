@@ -24,15 +24,12 @@ const GB = 1024 ** 3;
 /** The model with the buffers of the full context: the server always has them. */
 const MODEL_BYTES = 0.65 * GB;
 const BYTES_PER_SQUARE_TOKEN = 62;
-/** Stays free for everybody else. */
-const RESERVE_BYTES = 1.5 * GB;
-/** Never ask for more of the machine than this: a small one must reach it when it is idle. */
-const MAX_SHARE_OF_MACHINE = 0.6;
+/** Stays free for everybody else: a bit more than the 15% at which our earlyoom ends processes. */
+const reserveBytes = () => Math.min(2.2 * GB, 0.16 * totalmem());
 
 /** Free memory that must be there before `tokens` are embedded at once. */
 export function memoryFor(tokens: number): number {
-  const need = RESERVE_BYTES + MODEL_BYTES + BYTES_PER_SQUARE_TOKEN * Math.min(tokens, MAX_CONTEXT) ** 2;
-  return Math.min(need, MAX_SHARE_OF_MACHINE * totalmem());
+  return reserveBytes() + MODEL_BYTES + BYTES_PER_SQUARE_TOKEN * Math.min(tokens, MAX_CONTEXT) ** 2;
 }
 
 /** How many tokens may be embedded at once now. */
@@ -40,7 +37,7 @@ export function tokenBudget(): number {
   if (platform() !== 'linux' || usesGpu()) return Infinity;
   const free = availableMemory();
   if (memoryFor(MAX_CONTEXT) <= free) return Infinity;
-  return Math.floor(Math.sqrt(Math.max(0, free - RESERVE_BYTES - MODEL_BYTES) / BYTES_PER_SQUARE_TOKEN));
+  return Math.floor(Math.sqrt(Math.max(0, free - reserveBytes() - MODEL_BYTES) / BYTES_PER_SQUARE_TOKEN));
 }
 
 const tokensOf = (m: UnembeddedMessage) => maxTokens(DOC_PREFIX + m.embed_text.trim().slice(0, MAX_EMBED_CHARS));
@@ -58,11 +55,11 @@ export function selectFitting(messages: UnembeddedMessage[], budget: number): Un
 
 function readFitting(limit: number): UnembeddedMessage[] {
   const budget = tokenBudget();
-  return selectFitting(getUnembeddedMessages(limit, budget - maxTokens(DOC_PREFIX)), budget);
+  return selectFitting(getUnembeddedMessages(limit, m => tokensOf(m) <= budget), budget);
 }
 
 /** True when something waits that may be embedded now. */
-export const canEmbedNow = (): boolean => readFitting(80).length > 0;
+export const canEmbedNow = (): boolean => readFitting(1).length > 0;
 
 /**
  * The next messages that may be embedded now. `mustWait` says that there are

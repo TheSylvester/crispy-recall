@@ -254,8 +254,11 @@ async function backfillUnderLock(memory: MemoryWait): Promise<boolean> {
     }
 
     try {
-      const results = await Promise.all(batches.map(b => embedMessageBatch(b)));
-      const batchTotal = results.reduce((sum, n) => sum + n, 0);
+      // Both end before a next round: it may end the server.
+      const results = await Promise.allSettled(batches.map(b => embedMessageBatch(b)));
+      const failed = results.find(r => r.status === 'rejected');
+      if (failed) throw failed.reason;
+      const batchTotal = results.reduce((sum, r) => sum + (r.status === 'fulfilled' ? r.value : 0), 0);
       if (batchTotal === 0) throw new Error('Embedding made no progress; pending messages remain searchable by keyword');
       totalEmbedded += batchTotal;
       consecutiveFailures = 0;

@@ -15,12 +15,12 @@ import { MemoryWait, memoryFor, selectFitting, tokenBudget } from '../../src/rec
 const message = (id: string, chars: number) => ({ message_id: id, session_id: 's', message_text: '', embed_text: 'x'.repeat(chars) });
 const ids = (ms: Array<{ message_id: string }>) => ms.map(m => m.message_id).join('');
 const mixed = [message('a', 300), message('L', 14_000), message('b', 300)];
-beforeEach(() => Object.assign(at, { platform: 'linux', total: 16 * GB, free: 2.3 * GB, gpu: false }));
+beforeEach(() => Object.assign(at, { platform: 'linux', total: 16 * GB, free: 3.0 * GB, gpu: false }));
 
 it('covers the measured peak of the model at each size, with the reserve on top', () => {
   // [tokens, peak in MB]: the child at the full context with a short text, the server with longer ones, the child with the longest.
   for (const [tokens, peakMb] of [[52, 651], [402, 653], [2002, 896], [4000, 1_472], [8002, 4_469]] as const) {
-    const need = memoryFor(tokens) - 1.5 * GB;
+    const need = memoryFor(tokens) - 2.2 * GB;
     expect(need).toBeGreaterThan(peakMb * 1e6);
     expect(need).toBeLessThan(peakMb * 1e6 * 1.2);
   }
@@ -28,11 +28,11 @@ it('covers the measured peak of the model at each size, with the reserve on top'
 });
 it('takes the short messages and leaves the long one, until the memory is there', () => {
   expect(ids(selectFitting(mixed, tokenBudget()))).toBe('ab');
-  at.free = 6.1 * GB;
+  at.free = 6.8 * GB;
   expect(ids(selectFitting(mixed, tokenBudget()))).toBe('aLb');
 });
 it('takes nothing when only the reserve is left', () => {
-  at.free = 1.6 * GB;
+  at.free = 2.5 * GB;
   expect(selectFitting(mixed, tokenBudget())).toEqual([]);
 });
 it('counts the messages of one batch together', () => {
@@ -40,11 +40,14 @@ it('counts the messages of one batch together', () => {
   const many = Array.from({ length: 80 }, (_, i) => message(String(i), 1000));
   expect(selectFitting(many, tokenBudget())).toHaveLength(4);
 });
-it('guards a small machine too, with a limit that it can reach', () => {
-  at.total = 7.7 * GB;
-  at.free = 2.3 * GB;
+it('guards a small machine too, with a smaller reserve, and never lets in what is larger than the free memory', () => {
+  at.total = 5.8 * GB;
+  at.free = 3.7 * GB;
   expect(ids(selectFitting(mixed, tokenBudget()))).toBe('ab');
-  at.free = 4.7 * GB;
+  at.total = 7.7 * GB;
+  at.free = 2.1 * GB;
+  expect(ids(selectFitting(mixed, tokenBudget()))).toBe('ab');
+  at.free = 5.8 * GB;
   expect(ids(selectFitting(mixed, tokenBudget()))).toBe('aLb');
 });
 it.each([['a graphics card', { gpu: true }], ['another system', { platform: 'darwin' }]])('does not guard %s', (_, change) => {

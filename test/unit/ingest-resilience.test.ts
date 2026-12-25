@@ -16,7 +16,7 @@ import { repairMessages } from '../../src/recall/repair-messages.js';
 import { buildEmbedText } from '../../src/recall/embed-config.js';
 
 const embedBatch = vi.hoisted(() => vi.fn());
-vi.mock('../../src/recall/embedder.js', () => ({ embedBatch }));
+vi.mock('../../src/recall/embedder.js', () => ({ embedBatch, usesGpu: () => true }));
 let dir: string, restore: () => void;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'recall-ingest-resilience-'));

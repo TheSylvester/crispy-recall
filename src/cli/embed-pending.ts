@@ -58,7 +58,7 @@ async function drain(memory: MemoryWait): Promise<boolean> {
     let scanned = false;
     try { scanned = await scanIfDue(); } catch { /* it pauses, then it is due again */ }
     if (idle && !scanned) return true;
-    if (mustWait && !scanned && !await memory.step()) return true;
+    if (mustWait && !await memory.step()) return true;
   }
   return false;
 }

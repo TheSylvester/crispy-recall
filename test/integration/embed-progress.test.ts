@@ -67,7 +67,7 @@ describe.skipIf(process.platform === 'win32')('embed-pending progress', () => {
     getDb(dbPath()).run("DELETE FROM embed_queue WHERE message_id = 'unqueued'");
     const low = join(home, 'low.cjs'), calls = join(home, 'calls');
     // Little memory for the first three seconds; note what each model start gets.
-    writeFileSync(low, "const os=require('node:os'),t=Date.now();os.totalmem=()=>16*1024**3;os.freemem=()=>(Date.now()-t<3000?2.3:8)*1024**3;");
+    writeFileSync(low, "const os=require('node:os'),t=Date.now();os.totalmem=()=>16*1024**3;os.freemem=()=>(Date.now()-t<3000?3:8)*1024**3;");
     const note = `fs.appendFileSync(${JSON.stringify(calls)},String(process.argv.join(' ').length>5000?'long ':'short '));`;
     const result = run(false, how.sessionId, { preload: low, eachEmbed: note, bundle: how.bundle });
     expect(result.error).toBeUndefined(); expect(result.status, result.stderr).toBe(0);
@@ -76,11 +76,30 @@ describe.skipIf(process.platform === 'win32')('embed-pending progress', () => {
     expect(existsSync(join(home, 'logs/embed-failure.json'))).toBe(false);
     expect(existsSync(join(home, 'run/embed.lock'))).toBe(false);
   }, 15_000); // one wait step takes five seconds
+  it('does not let a short reply hide the others when the turn before it makes it too long', () => {
+    const insert = (id: string, session: string, seq: number, text: string, at: number) => getDb(dbPath()).run('INSERT INTO messages (message_id, session_id, message_seq, message_text, created_at) VALUES (?, ?, ?, ?, ?)', [id, session, seq, text, at]);
+    insert('turn', 'a', 0, 'word '.repeat(300), 1); insert('reply', 'a', 1, 'ok', 3); insert('unqueued', 'b', 0, 'short text '.repeat(8), 2);
+    getDb(dbPath()).run("DELETE FROM embed_queue WHERE message_id = 'unqueued'");
+    expect(getUnembeddedMessages(80, m => m.embed_text.length <= 200).map(m => m.message_id)).toEqual(['unqueued']);
+  });
+  it.runIf(process.platform === 'linux')('sleeps between two looks while it waits, also when a scan is due each time', () => {
+    seed('long '.repeat(3000));
+    const low = join(home, 'low.cjs'), naps = join(home, 'naps');
+    // Never enough memory, and a clock that makes a scan due in every round. The wait of ten minutes passes at once.
+    writeFileSync(low, `const os=require('node:os'),fs=require('node:fs');os.totalmem=()=>16*1024**3;os.freemem=()=>3*1024**3;
+let n=0;const now=Date.now;Date.now=()=>now()+(n+=60000);
+const st=globalThis.setTimeout;globalThis.setTimeout=(f,ms,...a)=>ms===5000?(fs.appendFileSync(${JSON.stringify(naps)},'z'),st(f,0,...a)):st(f,ms,...a);`);
+    const result = run(false, undefined, { preload: low });
+    expect(result.error).toBeUndefined(); expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(naps, 'utf8')).toHaveLength(120);
+    expect(vectorIds()).toEqual([]);
+    expect(existsSync(join(home, 'run/embed.lock'))).toBe(false);
+  }, 15_000);
   it('passes over long messages to the short ones behind them', () => {
     const insert = (id: string, text: string, at: number) => getDb(dbPath()).run('INSERT INTO messages (message_id, session_id, message_seq, message_text, created_at) VALUES (?, ?, 0, ?, ?)', [id, id, text, at]);
     for (let i = 0; i < 250; i++) insert(`long-${i}`, 'long '.repeat(500), 1000 + i);
     insert('short', 'short text '.repeat(8), 1);
-    expect(getUnembeddedMessages(80, 1000).map(m => m.message_id)).toEqual(['short']);
+    expect(getUnembeddedMessages(80, m => m.embed_text.length <= 1000).map(m => m.message_id)).toEqual(['short']);
     expect(getUnembeddedMessages(80)).toHaveLength(80);
   });
   it('embeds legacy NUL text through real argv transport and exits', () => {
