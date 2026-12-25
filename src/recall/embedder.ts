@@ -1123,14 +1123,18 @@ async function embedViaHttp(socketPath: string, texts: string[]): Promise<Float3
 // Process Embedding (one-shot path)
 // ---------------------------------------------------------------------------
 
+/** Time limit of a one-shot child: loading the model, and each text. */
+const ONE_SHOT_BASE_MS = 600_000;
+const ONE_SHOT_PER_TEXT_MS = 30_000;
+
 /**
  * Embed texts by spawning a fresh llama-embedding process.
  * Extracted from original embedBatch() internals — identical behavior.
  *
- * `opts.timeoutMs` bounds the child's total runtime (model load + compute).
- * The default embedBatch path passes none (backfill batches are legitimately
- * slow); the query coordinator passes a generous compute deadline so a wedged
- * one-shot child can never hold cross-process leadership forever.
+ * `opts.timeoutMs` bounds the child's total runtime (model load + compute), so
+ * that a wedged child can never hold the embed lock or the query leadership
+ * forever. The default is generous and grows with the batch: a full batch on a
+ * slow CPU is legitimately slow.
  */
 async function embedViaProcess(
   texts: string[],
@@ -1199,7 +1203,8 @@ async function embedViaProcess(
       // per batch, at the end of every turn. Server mode is off on Windows, so
       // this one-shot path runs for every embed there.
       windowsHide: true,
-      ...(opts?.timeoutMs ? { timeout: opts.timeoutMs, killSignal: 'SIGKILL' as const } : {}),
+      timeout: opts?.timeoutMs ?? ONE_SHOT_BASE_MS + ONE_SHOT_PER_TEXT_MS * texts.length,
+      killSignal: 'SIGKILL',
     });
 
     if (stderr) {
