@@ -129,11 +129,11 @@ describe('the digest of a mirror', () => {
     m.push('new 3\n');
     expect(readFileSync(m.abs, 'utf8')).toBe('new 1\nnew 2\nnew 3\n');
     m.expectReads(1);
+    m.push('once more\n', { reset: true, final: false });
+    m.expectReads(0);
     m.push('at once\n', { reset: true });
     m.expectReads(1);
     m.push('more\n');
-    m.expectReads(0);
-    m.push('once more\n', { reset: true, final: false });
     m.expectReads(0);
   });
 
