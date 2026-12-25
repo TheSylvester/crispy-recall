@@ -62,12 +62,15 @@ function runHook(payload: object): Promise<{ code: number | null; ms: number }> 
   });
 }
 
+/** The file appears with its content: a reader polls for it. */
+const recordArgv = (file: string) => `const fs=require('fs'),f=${JSON.stringify(file)};fs.writeFileSync(f+'.tmp',JSON.stringify(process.argv.slice(2)));fs.renameSync(f+'.tmp',f);\n`;
+
 /** A stand-in for the staged push-pending bundle: it records its argv. */
 function stagePushRecorder(): void {
   mkdirSync(join(recallHome, 'bin'), { recursive: true });
   writeFileSync(
     join(recallHome, 'bin', 'push-pending.js'),
-    `require('fs').writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));\n`,
+    recordArgv(argvFile),
   );
 }
 
@@ -76,7 +79,7 @@ function stageEmbedRecorder(): void {
   mkdirSync(join(recallHome, 'bin'), { recursive: true });
   writeFileSync(
     join(recallHome, 'bin', 'embed-pending.js'),
-    `require('fs').writeFileSync(${JSON.stringify(embedFile)}, JSON.stringify(process.argv.slice(2)));\n`,
+    recordArgv(embedFile),
   );
 }
 
