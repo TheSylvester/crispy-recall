@@ -917,6 +917,26 @@ export function getEmbedCoverage(): number {
   }
 }
 
+const VECTOR_PAGE = 512;
+
+/**
+ * All current vectors, in pages, without a look at `messages`. Rowid order: it
+ * decides between equal scores, and it is the order of the joined scan. The
+ * caller holds a savepoint, so that all pages come from one snapshot.
+ */
+function* currentVectorPages(): Generator<Array<Record<string, unknown>>> {
+  const page = db().prepare(
+    `SELECT rowid AS id, message_id, embedding_q8, norm, quant_scale FROM message_vectors
+     WHERE rowid > ? AND embed_version = ? ORDER BY rowid LIMIT ${VECTOR_PAGE}`,
+  );
+  for (let after = 0; ;) {
+    const rows = page.all([after, EMBED_VERSION]) as Array<Record<string, unknown>>;
+    yield rows;
+    if (rows.length < VECTOR_PAGE) return;
+    after = rows[rows.length - 1]!.id as number;
+  }
+}
+
 /**
  * Semantic search over message_vectors using brute-force q8 dot product.
  *
@@ -977,25 +997,33 @@ export function searchMessagesSemantic(
     //     whose length differs from the query's, so a future dimension bump can
     //     never corrupt a score.
     const versionClause = opts?.tolerant ? '' : ' AND mv.embed_version = ?';
-    if (!opts?.tolerant) params.push(EMBED_VERSION);
+    // Without a scope nearly every vector passes the filters, so the scan reads
+    // the vectors alone and looks up only those that can win. Any other scope,
+    // and tolerant mode, keep the join: another plan would change the order of
+    // equal scores.
+    const wholeTable = !opts?.tolerant && !scope && !opts?.vendor && !opts?.sessionId
+      && opts?.createdFrom === undefined && opts?.createdTo === undefined;
 
     // One snapshot for both reads: a concurrent delete or re-embed between the
     // scan and the detail lookups must not lose or alter a winner.
     db().exec('SAVEPOINT semantic_scan');
     snapshotOpen = true;
 
-    const scan = db().prepare(
+    const batches: Iterable<Iterable<unknown>> = wholeTable ? currentVectorPages() : [db().prepare(
       `SELECT mv.message_id, mv.embedding_q8, mv.norm, mv.quant_scale
        FROM message_vectors mv
        JOIN messages m ON m.message_id = mv.message_id
        WHERE 1=1${filterClauses}${versionClause}`,
-    );
+    ).iterate(opts?.tolerant ? params : [...params, EMBED_VERSION])];
+    const passesFilters = wholeTable
+      ? db().prepare(`SELECT 1 FROM messages m WHERE m.message_id = ?${filterClauses}`)
+      : null;
 
     // Brute-force q8 dot product scan over filtered vectors
     const MAX_PREVIEW = 400;
     const best = new TopN<string>(limit);
 
-    for (const r of scan.iterate(params)) {
+    for (const batch of batches) for (const r of batch) {
       const row = r as Record<string, unknown>;
 
       const storedNorm = row.norm as number;
@@ -1018,6 +1046,8 @@ export function searchMessagesSemantic(
       const dotRaw = dotProductQ8(queryQ8, storedQ8);
       const approxCosine = (dotRaw * queryScale * storedScale) / (queryNorm * storedNorm);
 
+      if (best.rejects(approxCosine)) continue;
+      if (passesFilters && !passesFilters.get([row.message_id, ...params])) continue;
       best.add(row.message_id as string, approxCosine);
     }
 

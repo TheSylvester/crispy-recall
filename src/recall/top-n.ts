@@ -20,9 +20,14 @@ export class TopN<T> {
     this.n = Math.max(0, Math.trunc(n) || 0); // as `slice(0, n)` reads n ≥ 0
   }
 
-  add(item: T, score: number): void {
+  /** True when an item with this score cannot enter any more. */
+  rejects(score: number): boolean {
     // An unfilled list takes every score; `floor` applies only once N are held.
-    if (this.floor !== -Infinity && score <= this.floor) return;
+    return this.floor !== -Infinity && score <= this.floor;
+  }
+
+  add(item: T, score: number): void {
+    if (this.rejects(score)) return;
     this.kept.push({ item, score });
     if (this.kept.length >= Math.max(2 * this.n, 1)) this.trim();
   }

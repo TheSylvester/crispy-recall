@@ -18,6 +18,14 @@ describe('TopN', () => {
     }
   });
 
+  it('rejects exactly the scores that add would drop', () => {
+    const top = new TopN<number>(2);
+    expect(top.rejects(-Infinity)).toBe(false);
+    for (const score of [5, 3, 4, 1]) { expect(top.rejects(score)).toBe(false); top.add(score, score); }
+    expect([4, 3.9, -Infinity].map(s => top.rejects(s))).toEqual([true, true, true]);
+    expect([4.1, NaN].map(s => top.rejects(s))).toEqual([false, false]);
+  });
+
   it('keeps order for ascending and descending streams', () => {
     const up = Array.from({ length: 300 }, (_, item) => ({ item, score: item }));
     for (const all of [up, up.slice().reverse()]) {

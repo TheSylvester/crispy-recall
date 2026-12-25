@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { _setTestRoot, dbPath } from '../../src/paths.js';
 import { _resetDb, getDb } from '../../src/db.js';
-import { getEmbedCoverage, getEmbedVersionStats, searchMessagesSemantic } from '../../src/recall/message-store.js';
+import { STALE_VECTOR_SQL, getEmbedCoverage, getEmbedVersionStats, searchMessagesSemantic } from '../../src/recall/message-store.js';
 import { EMBED_VERSION } from '../../src/recall/embed-config.js';
 
 const N = 600;
@@ -44,6 +44,9 @@ function seedDb(): void {
       [id, blob, i % 40 === 0 ? 0 : 100, i % 9 === 0 ? EMBED_VERSION - 1 : EMBED_VERSION],
     );
   }
+  // Gaps in the rowids, and a page of 512 that ends inside a run of equal scores.
+  d.exec(`DELETE FROM message_vectors WHERE rowid % 37 = 5;
+          INSERT OR REPLACE INTO message_vectors SELECT * FROM message_vectors WHERE rowid % 41 = 7;`);
   for (let i = 0; i < 20; i++) {
     d.run('INSERT INTO session_provenance (session_id, vendor, kind, updated_at) VALUES (?, ?, ?, 0)',
       [`s${i}`, i % 2 ? 'codex' : 'claude', 'root']);
@@ -117,22 +120,32 @@ describe('streamed semantic scan', () => {
     });
   }
 
-  it('is not affected by another process that writes between the two reads', () => {
+  const isDetail = (sql: string) => sql.includes('message_preview_raw');
+  it.each([
+    ['between the scan and the details', {}, '', []],
+    ['between the scan and the details of a project', { projectId: '/p/3' }, ' AND m.project_id = ?', ['/p/3']],
+    ['between two pages of vectors', {}, '', []],
+  ])('is not affected by another process that writes %s', (name, opts, where, params) => {
     const d = getDb(dbPath());
     const q = new Int8Array(768).fill(3);
-    const before = reference(q, 20, '', [], false);
+    const before = reference(q, 20, where, params, false);
     const other = new Database(dbPath());
     const prepare = d.prepare.bind(d);
-    let calls = 0;
+    let writes = 0;
+    const deleteAll = () => {
+      writes++;
+      other.exec("DELETE FROM message_vectors; DELETE FROM messages WHERE retrieval_class = 'hot'");
+    };
     const spy = vi.spyOn(d, 'prepare').mockImplementation((sql) => {
-      if (++calls === 2) { // the detail statement: the scan is complete
-        other.exec("DELETE FROM message_vectors; DELETE FROM messages WHERE retrieval_class = 'hot'");
-      }
-      return prepare(sql);
+      if (!name.includes('pages') && isDetail(sql)) deleteAll();
+      const st = prepare(sql);
+      if (!name.includes('pages') || !sql.includes('ORDER BY rowid')) return st;
+      let pages = 0;
+      return { ...st, all: (p) => { if (++pages === 2) deleteAll(); return st.all(p); } };
     });
     try {
-      expect(searchMessagesSemantic(q, 2, 0.5, { limit: 20 })).toEqual(before);
-      expect(calls).toBe(2);
+      expect(searchMessagesSemantic(q, 2, 0.5, { ...opts, limit: 20 })).toEqual(before);
+      expect(writes).toBe(1);
     } finally {
       spy.mockRestore();
       other.close();
@@ -145,9 +158,8 @@ describe('streamed semantic scan', () => {
     const d = getDb(dbPath());
     const q = new Int8Array(768).fill(3);
     const prepare = d.prepare.bind(d);
-    let calls = 0;
     const spy = vi.spyOn(d, 'prepare').mockImplementation((sql) => {
-      if (++calls === 2) {
+      if (isDetail(sql)) {
         d.exec('ROLLBACK');
         throw new Error('out of memory');
       }
@@ -170,7 +182,25 @@ describe('streamed semantic scan', () => {
     // Only an agent row is stale: hot coverage stays 1.
     d.run(`UPDATE message_vectors SET embed_version = 1 WHERE message_id = 'm17'`);
     expect(getEmbedCoverage()).toBe(1);
+    // A future version is not the current one either.
+    d.run(`UPDATE message_vectors SET embed_version = ${EMBED_VERSION + 1} WHERE message_id = 'm3'`);
+    expect(getEmbedCoverage()).toBeLessThan(1);
+    expect(getEmbedCoverage()).toBe(getEmbedVersionStats().coverage);
     d.run('DELETE FROM message_vectors');
     expect(getEmbedCoverage()).toBe(1);
+  });
+
+  it('asks the small index for old vectors, and no scan of a scope uses that index', () => {
+    const d = getDb(dbPath());
+    const plan = (sql: string, params: unknown[] = []) => d.all(`EXPLAIN QUERY PLAN ${sql}`, params).map(r => r.detail).join('\n');
+    const index = `idx_message_vectors_stale_v${EMBED_VERSION}`;
+    expect(plan(STALE_VECTOR_SQL)).toContain(index);
+    const scans = () => cases.flatMap(([, , where, params]) => [false, true].map(tolerant => plan(
+      `SELECT mv.message_id, mv.embedding_q8 FROM message_vectors mv JOIN messages m ON m.message_id = mv.message_id
+       WHERE 1=1 AND m.retrieval_class = 'hot'${where}${tolerant ? '' : ' AND mv.embed_version = ?'}`,
+      tolerant ? params : [...params, EMBED_VERSION])));
+    const withIndex = scans();
+    d.exec(`DROP INDEX ${index}`);
+    expect(withIndex).toEqual(scans());
   });
 });
