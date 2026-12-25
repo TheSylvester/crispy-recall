@@ -206,13 +206,16 @@ export async function runHistory({ seed, steps, newPoints, clock }: HistoryOptio
         ...(s.agent ? { hook: { isSubagent: true, payloadSessionId: PARENT, agentId: 'a' } } : {}),
       };
       clock.now += 1000;
-      const r = appendMirrorBytes(s.mirror, body, {
-        offset, reset: s.rewritten && offset === 0, final, now: new Date(clock.now),
-        beforeSwap: file => markReset(db, s.mirror, file),
-      });
+      const append = () => {
+        const result = appendMirrorBytes(s.mirror, body, {
+          offset, reset: s.rewritten && offset === 0, final, now: new Date(clock.now),
+          beforeSwap: file => markReset(db, s.mirror, file),
+        });
+        utimesSync(appendTarget(s.mirror), clock.now / 1000, clock.now / 1000);
+        return result;
+      };
+      const r = points ? points.append(s.mirror, append) : append();
       if (!r.ok) throw new Error(`append: ${JSON.stringify(r)}`);
-      points?.appendedAt(s.mirror, offset);
-      utimesSync(appendTarget(s.mirror), clock.now / 1000, clock.now / 1000);
       writeSidecar(s.mirror, mergeMirrorMeta(readMirrorMeta(s.mirror), metaToSidecar(HOST, meta, new Date(clock.now).toISOString())));
       if (!r.incoming && (final || body.at(-1) === 0x0a)) {
         jobs.push({ host: HOST, vendor: s.vendor, rel: s.rel, abs: s.mirror, mtimeInt: clock.now, size: r.size, meta });

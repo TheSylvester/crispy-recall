@@ -96,15 +96,15 @@ function transcript(vendor: 'claude' | 'codex', sid = randomUUID(), folder = '-w
   let size = 0;
   let read = 0;
   /** Append and ingest. Returns how the mirror was read: `tail`, or the reason of a whole read. */
-  const push = async (text: string, meta: AppendMeta = {}): Promise<string> => {
+  const push = async (text: string, meta: AppendMeta = {}, beforeRead?: () => void): Promise<string> => {
     const body = Buffer.from(text);
     if (meta.reset) size = 0;
-    const r = appendMirrorBytes(mirror, body, {
+    const r = points.append(mirror, () => appendMirrorBytes(mirror, body, {
       offset: size, reset: !!meta.reset, final: true, now: new Date(clock.now), beforeSwap: file => markReset(db(), mirror, file),
-    });
+    }));
     if (!r.ok) throw new Error(r.reason);
-    points.appendedAt(mirror, size);
     size = r.size;
+    beforeRead?.();
     writeSidecar(mirror, metaToSidecar('sat', meta, new Date(clock.now).toISOString()));
     let line = '';
     const outcome = await runPushIngest(
@@ -232,31 +232,51 @@ describe('the whole mirror is read', () => {
     expect(t.texts()).toEqual(['A', 'B', 'C', 'D', 'E']);
   });
 
-  it('when another file stands at the path, or a shorter one', async () => {
-    const t = transcript('claude');
-    await t.push(t.say(0, 'a'));
-    copyFileSync(t.mirror, `${t.mirror}.copy`);
-    renameSync(`${t.mirror}.copy`, t.mirror);
-    expect(await t.push(t.say(1, 'b'))).toBe('other-file');
+  it('when anybody but the hub changed the file', async () => {
+    const start = async () => { const t = transcript('claude'); await t.push(t.say(0, 'a') + t.say(1, 'b')); return t; };
+    const others: Record<string, (t: Awaited<ReturnType<typeof start>>) => void> = {
+      replaced: t => { copyFileSync(t.mirror, `${t.mirror}.copy`); renameSync(`${t.mirror}.copy`, t.mirror); },
+      'rewritten in place': t => writeFileSync(t.mirror, t.say(0, 'a') + t.say(5, 'c')),
+      'cut and grown again': t => { truncateSync(t.mirror, t.say(0, 'a').length); writeFileSync(t.mirror, t.say(5, 'c'), { flag: 'a' }); },
+    };
+    for (const other of Object.values(others)) {
+      const change = (t: Awaited<ReturnType<typeof start>>) => {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); // the file system's clock is coarse
+        other(t);
+      };
+      // Before the append, and between the append and the read of it.
+      const early = await start();
+      change(early);
+      expect(await early.push(early.say(2, 'd'))).toBe('no-point');
+      const late = await start();
+      expect(await late.push(late.say(2, 'd'), {}, () => change(late))).toBe('changed');
+    }
   });
 
-  it('when somebody cut the mirror, also when it is longer again', async () => {
+  it('when somebody cut the mirror and the hub goes on from there', async () => {
     const t = transcript('claude');
     await t.push(t.say(0, 'a') + t.say(1, 'b'));
     t.cut(t.say(0, 'a').length);
     expect(await t.push(t.say(2, 'c') + t.say(3, 'd'))).toBe('no-point');
     expect(t.texts()).toEqual(['a', 'b', 'c', 'd']); // what was stored stays
-
-    // Cut between the append and the read of it.
-    const point = { file: 'f', sessionId: 'one', offset: 1e6, fullReadAt: clock.now } as ResumePoint;
-    expect(() => checkPoint(point, t.mirror, 'f', 'one')).toThrow('shorter');
   });
 
-  it('when the file is taken for another session', () => {
+  it('after an append that failed when the bytes were written', async () => {
     const t = transcript('claude');
-    const point = { file: 'f', sessionId: 'one', offset: 0, fullReadAt: clock.now } as ResumePoint;
-    expect(() => checkPoint(point, t.mirror, 'f', 'one')).not.toThrow();
-    expect(() => checkPoint(point, t.mirror, 'f', 'two')).toThrow('other-session');
+    await t.push(t.say(0, 'a'));
+    expect(() => t.points.append(t.mirror, () => {
+      writeFileSync(t.mirror, t.say(1, 'b'), { flag: 'a' });
+      throw new Error('EIO');
+    })).toThrow('EIO');
+    expect(t.points.take(t.mirror)).toBeUndefined();
+  });
+
+  it('when the file is taken for another session', async () => {
+    const t = transcript('claude');
+    await t.push(t.say(0, 'a'));
+    const point = t.points.take(t.mirror)!;
+    expect(() => checkPoint(point, t.mirror, t.sid)).not.toThrow();
+    expect(() => checkPoint(point, t.mirror, 'other')).toThrow('other-session');
   });
 
   it('when a call id occurs again', async () => {
@@ -315,16 +335,42 @@ describe('the whole mirror is read', () => {
     expect(t.rows().map(r => r.seq)).toEqual([0, 1, 2]);
   });
 
-  it('when a message id is no string, or looks like the one of a fork', async () => {
-    const t = transcript('claude');
-    const numbered = `${JSON.stringify({ ...JSON.parse(t.say(0, 'a')) as object, uuid: 1.5 })}\n`;
-    expect(await t.push(numbered)).toBe('no-point');
-    expect(await t.push(t.say(1, 'b'))).toBe('no-point');
+  describe('when the ids of two rows can be taken for each other', () => {
+    const scoped = (sid: string) => `session:${sid}:x`;
+    const meta = (t: ReturnType<typeof transcript>, uuid: string) => t.say(8, '<environment_context> e', { uuid });
+    const pair = () => { const one = transcript('claude'); return [one, transcript('claude', one.sid, '-other')] as const; };
 
-    const s = transcript('claude');
-    await s.push(s.say(0, 'a', { uuid: 'x' }));
-    expect(await s.push(s.say(1, 'b', { uuid: `session:${s.sid}:x` }))).toBe('ids');
-    expect(await s.push(s.say(2, 'c'))).toBe('no-point');
+    it('an id that is no string', async () => {
+      const t = transcript('claude');
+      await t.push(`${JSON.stringify({ ...JSON.parse(t.say(0, 'a')) as object, uuid: 1.5 })}\n`);
+      expect(await t.push(t.say(1, 'b'))).toBe('rows');
+    });
+
+    it('an id in the form of a fork, on a last line that is read again', async () => {
+      const t = transcript('claude');
+      await t.push(t.say(0, 'a', { uuid: 'x' }) + t.say(1, 'b', { uuid: scoped(t.sid) }).trimEnd());
+      expect(await t.push('\n')).toBe('rows');
+    });
+
+    it('such an id from a second file, and an omitted entry with it, or the first id again', async () => {
+      const [one, two] = pair();
+      await one.push(one.say(0, 'a', { uuid: 'x' }));
+      await two.push(two.say(1, 'b', { uuid: scoped(one.sid) }));
+      expect(await one.push(meta(one, scoped(one.sid)))).toBe('rows');
+      await one.push(one.say(0, 'a', { uuid: 'x' }));
+      expect(await one.push(one.say(2, 'c'))).toBe('rows');
+    });
+
+    it('an id that reads like two rows, or that SQLite cannot hold', async () => {
+      for (const [ids, odd] of [[['a', 'b'], 'a\u00000\nb'], [['\ud800'], '\ufffd']] as const) {
+        const [one, two] = pair();
+        await two.push(meta(two, 'old'));
+        await one.push(ids.map((uuid, i) => one.say(i, `text ${i}`, { uuid })).join(''));
+        await two.push(meta(two, 'new') + two.say(1, 'odd', { uuid: odd }), { reset: true });
+        expect(await one.push(one.say(3, 'c'))).toBe('rows');
+        expect(one.texts()).toEqual(expect.arrayContaining(['text 0', 'odd', 'c']));
+      }
+    });
   });
 
   it('when the rows change before the transaction begins', async () => {

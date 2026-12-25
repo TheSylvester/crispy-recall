@@ -42,7 +42,7 @@ import type {
   MessageRecord, MessageVectorRecord, SessionAliasRecord, SessionProvenanceRecord,
 } from './message-store.js';
 import {
-  ResumeRefused, checkPoint, hasPlainIds, nextPoint, partReaders, rowsOfPoint,
+  ResumeRefused, checkPoint, nextPoint, partReaders, rowsOfPoint,
   type ResumePoint, type ResumePoints, type RowPosition, type TranscriptPart,
 } from './resume-point.js';
 import { classifySession, type HookContext } from './session-classifier.js';
@@ -362,8 +362,6 @@ export async function ingestSessionMessages(
     if (!point && records.length === 0) {
       return storeNothing();
     }
-    const plainIds = !points || hasPlainIds(records);
-    if (point && !plainIds) throw new ResumeRefused('ids');
 
     // 6 & 7. Batch insert messages + provenance/aliases in ONE transaction.
     // When force is set, the session's existing rows are cleared inside the
@@ -397,11 +395,11 @@ export async function ingestSessionMessages(
       };
     }
 
-    if (part && plainIds) {
+    if (part) {
       const { entries } = part.settled;
       const { records: rows, next } = entries === rawEntries ? all : buildRecords(entries, identity, start);
       const nextOne = nextPoint(point, part, {
-        file: mirror?.identity ?? null, sessionId: canonicalId, rows, next, cwd: point?.cwd ?? entriesCwd(entries),
+        sessionId: canonicalId, rows, next, cwd: point?.cwd ?? entriesCwd(entries),
       });
       if (nextOne) points!.put(transcriptPath, nextOne);
     }
@@ -425,7 +423,7 @@ export async function ingestSessionMessages(
     try {
       if (options?.force || options?.correct) throw new ResumeRefused('repair');
       if (mirror?.reset) throw new ResumeRefused('reset');
-      checkPoint(point, transcriptPath, mirror?.identity ?? null, canonicalId);
+      checkPoint(point, transcriptPath, canonicalId);
       return { ...ingestFrom(point), read: { mode: 'tail', bytes } };
     } catch (err) {
       if (!(err instanceof ResumeRefused)) throw err;

@@ -4,10 +4,11 @@
  *
  * A point describes the part of the file before `offset`. It follows from those
  * bytes and the session id alone, never from later bytes or the database, and it
- * lives in memory only. The hub adds to a mirror or replaces it by another file,
- * so the part stays as it was read. Two more rules make a read from a point
- * store exactly what a read of the whole file stores:
+ * lives in memory only. Three rules make a read from a point store exactly what
+ * a read of the whole file stores:
  *
+ *   - The part is still what was read: only the hub's own appends have changed
+ *     the file since (`ResumePoints.append`).
  *   - Nothing in the new bytes changes what the part gives. A Claude entry
  *     stands alone. A Codex tool call takes its output from anywhere in the
  *     file, and the message ids count the entries, so a call id that occurs on
@@ -30,6 +31,7 @@ import { adaptCodexJsonlRecords } from '../adapters/codex/codex-jsonl-adapter.js
 import { parseCodexJsonlPart, type CodexJsonlEnvelope } from '../adapters/codex/codex-jsonl-reader.js';
 import type { JsonlPart } from '../adapters/jsonl-records.js';
 import type { TranscriptEntry } from '../transcript.js';
+import { fileIdentity } from './mirror-reset.js';
 import type { TranscriptVendor } from './transcript-layout.js';
 
 /** Ten days of pushes from four satellites needed 500 to read almost nothing twice. */
@@ -47,8 +49,8 @@ export interface RowPosition {
 }
 
 export interface ResumePoint {
-  /** The file that was read (`fileIdentity`). */
-  file: string;
+  /** The file as it was read, or as the hub's last append left it. */
+  stamp: string;
   sessionId: string;
   /** End of the part: the beginning of a line. */
   offset: number;
@@ -69,6 +71,16 @@ export class ResumeRefused extends Error {
   constructor(readonly reason: string, readonly bytesRead = 0) { super(`resume point refused: ${reason}`); }
 }
 
+/**
+ * Another one after every write, cut or replacement of the file, but for a
+ * change of equal size a few milliseconds after the one before: the clock of the
+ * file system is that coarse. The daily whole read is there for such a case.
+ */
+function fileStamp(path: string): string | null {
+  const st = statSync(path, { bigint: true, throwIfNoEntry: false });
+  return st ? `${st.dev}:${st.ino}:${st.size}:${st.ctimeNs}` : null;
+}
+
 /** The points of one daemon, by transcript path. The least recently used go first. */
 export class ResumePoints {
   private readonly points = new Map<string, ResumePoint>();
@@ -86,17 +98,25 @@ export class ResumePoints {
     if (this.points.size > MAX_POINTS) this.points.delete(this.points.keys().next().value!);
   }
 
-  /** Bytes were added at `offset`. Before the end of the part it is no longer what was read. */
-  appendedAt(path: string, offset: number): void {
-    if (offset < (this.points.get(path)?.offset ?? 0)) this.points.delete(path);
+  /**
+   * Run an append of the hub to the file at `path`. Its point stays valid when
+   * nobody else has changed the file since, and the append does not fail or put
+   * another file in its place.
+   */
+  append<T>(path: string, write: () => T): T {
+    const point = this.take(path);
+    const file = fileIdentity(path);
+    const known = point?.stamp === fileStamp(path);
+    const result = write();
+    if (point && known && fileIdentity(path) === file) this.put(path, { ...point, stamp: fileStamp(path)! });
+    return result;
   }
 }
 
 /** Throws when the file or the session is no longer the one of the point. */
-export function checkPoint(point: ResumePoint, path: string, file: string | null, sessionId: string): void {
-  if (point.file !== file) throw new ResumeRefused('other-file');
+export function checkPoint(point: ResumePoint, path: string, sessionId: string): void {
+  if (point.stamp !== fileStamp(path)) throw new ResumeRefused('changed');
   if (point.sessionId !== sessionId) throw new ResumeRefused('other-session');
-  if ((statSync(path, { throwIfNoEntry: false })?.size ?? 0) < point.offset) throw new ResumeRefused('shorter');
   if (Date.now() - point.fullReadAt >= MAX_AGE_MS) throw new ResumeRefused('old');
 }
 
@@ -108,6 +128,8 @@ export function checkPoint(point: ResumePoint, path: string, file: string | null
 export interface TranscriptPart {
   entries: TranscriptEntry[];
   bytes: number;
+  /** The file before it was read. */
+  stamp: string | null;
   /** The beginning of it, up to where the next point can be. */
   settled: {
     /** What these lines give alone. With an open call or a last line that can
@@ -167,6 +189,7 @@ function beforeOpenCall(records: CodexJsonlEnvelope[], complete: number): number
 function readPart<T>(format: Format<T>, path: string, sessionId: string, from: ResumePoint | undefined): TranscriptPart {
   const offset = from?.offset ?? 0;
   const firstEntry = from?.entries ?? 0;
+  const stamp = fileStamp(path);
   const { records, starts, complete, completeEnd, end } = format.parse(path, offset);
   const bytes = end - offset;
   if (from && records.some(r => from.callIds.has(format.callId(r)))) throw new ResumeRefused('call-id', bytes);
@@ -174,7 +197,7 @@ function readPart<T>(format: Format<T>, path: string, sessionId: string, from: R
   const entries = format.adapt(records, sessionId, firstEntry);
   const settled = records.slice(0, format.settle(records, complete));
   return {
-    entries, bytes,
+    entries, bytes, stamp,
     settled: {
       entries: settled.length === records.length ? entries : format.adapt(settled, sessionId, firstEntry),
       end: starts[settled.length] ?? completeEnd,
@@ -197,27 +220,27 @@ export const partReaders: Partial<Record<TranscriptVendor, PartReader>> = {
 
 type Row = { message_id: string; message_seq: number };
 
-/**
- * False when a transcript has ids of its own making: one that is not a string,
- * or that looks like the id the index gives a fork. SQLite and the search for
- * a free id take those for others.
- */
-export const hasPlainIds = (rows: Row[]): boolean =>
-  rows.every(({ message_id: id }) => typeof id === 'string' && !id.startsWith('session:'));
-
-const addRow = (hash: Hash, id: string, seq: number): void => { hash.update(`${id}\0${seq}\n`); };
+/** As JSON: no id can look like two rows, or like the text that SQLite makes of a broken one. */
+const addRow = (hash: Hash, id: string, seq: number): void => { hash.update(`${JSON.stringify([id, seq])}\n`); };
 
 /** Digest of the rows that the index must hold before the new messages. */
 export const rowsOfPoint = (point: ResumePoint): string => point.rows.copy().digest('hex');
 
-/** The same over rows of `sessionId` from the index, where an id can have the session as its prefix. */
-export function digestStoredRows(sessionId: string, rows: Row[]): string {
-  const prefix = `session:${sessionId}:`;
+/**
+ * True when the session `sessionId` holds exactly the rows of `digest`, apart
+ * from those with the ids of the new messages. A row can stand under the
+ * scoped form of its id. When one id stands there in both forms, the new messages
+ * and the old ones can mean the same row, and only a whole read decides that.
+ */
+export function holdsRows(digest: string, sessionId: string, stored: Row[], newIds: Set<string>): boolean {
+  const scope = `session:${sessionId}:`;
+  const all = new Set(stored.map(r => r.message_id));
+  if (stored.some(r => all.has(scope + r.message_id))) return false;
   const hash = createHash('sha256');
-  for (const { message_id: id, message_seq: seq } of rows.sort((a, b) => a.message_seq - b.message_seq)) {
-    addRow(hash, id.startsWith(prefix) ? id.slice(prefix.length) : id, seq);
+  for (const { message_id: id, message_seq: seq } of stored.filter(r => !newIds.has(r.message_id)).sort((a, b) => a.message_seq - b.message_seq)) {
+    addRow(hash, id.startsWith(scope) ? id.slice(scope.length) : id, seq);
   }
-  return hash.digest('hex');
+  return hash.digest('hex') === digest;
 }
 
 /**
@@ -227,17 +250,17 @@ export function digestStoredRows(sessionId: string, rows: Row[]): string {
  */
 export function nextPoint(
   from: ResumePoint | undefined,
-  { settled }: TranscriptPart,
-  read: { file: string | null; sessionId: string; cwd: string | undefined; rows: Row[]; next: RowPosition },
+  { settled, stamp }: TranscriptPart,
+  read: { sessionId: string; cwd: string | undefined; rows: Row[]; next: RowPosition },
 ): ResumePoint | undefined {
-  if (!read.file || !read.cwd || (!from && read.rows.length === 0)) return undefined;
+  if (!stamp || !read.cwd || (!from && read.rows.length === 0)) return undefined;
   const rows = from?.rows ?? createHash('sha256');
   for (const row of read.rows) addRow(rows, row.message_id, row.message_seq);
   const callIds = from?.callIds ?? new Set();
   for (const id of settled.callIds) callIds.add(id);
   if (callIds.size > MAX_CALL_IDS) return undefined;
   return {
-    file: read.file, sessionId: read.sessionId, offset: settled.end,
+    stamp, sessionId: read.sessionId, offset: settled.end,
     entries: (from?.entries ?? 0) + settled.entries.length, next: read.next, rows, cwd: read.cwd, callIds,
     fullReadAt: from?.fullReadAt ?? Date.now(),
   };

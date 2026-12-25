@@ -26,7 +26,7 @@ import { TopN } from './top-n.js';
 import { EMBED_VERSION } from './embed-config.js';
 import { mirrorHostRoot } from './mirror-meta.js';
 import { takeReset, type MirrorRead } from './mirror-reset.js';
-import { ResumeRefused, digestStoredRows } from './resume-point.js';
+import { ResumeRefused, holdsRows } from './resume-point.js';
 import { NEEDS_VECTOR_SQL, dequeueEmbedded, loadEmbedInputs, requeueSession } from './embed-queue.js';
 
 // ============================================================================
@@ -206,11 +206,10 @@ export function insertMessages(
       storedRows.set(sid, new Map(stored.map(r => [r.message_id, r.message_seq])));
       // A rotated/truncated source cannot establish a replacement global order.
       // Keep the indexed prefix and append new rows rather than colliding with it.
-      const others = stored.filter(r => !ids.has(r.message_id));
-      if (opts?.after !== undefined) {
-        if (digestStoredRows(sid, others) !== opts.after) throw new ResumeRefused('rows');
-      } else if (others.length > 0) {
-        partialSessions.set(sid, max);
+      if (opts?.after === undefined) {
+        if (stored.some(r => !ids.has(r.message_id))) partialSessions.set(sid, max);
+      } else if (!holdsRows(opts.after, sid, stored, ids)) {
+        throw new ResumeRefused('rows');
       }
     }
     const inAnySession = d.prepare('SELECT 1 FROM messages WHERE message_id = ?');
