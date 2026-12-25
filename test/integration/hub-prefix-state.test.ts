@@ -4,7 +4,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync,
+  appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -75,22 +75,23 @@ function mirror() {
   let states = new PrefixStates();
   const abs = join(sandbox, randomUUID(), 'a.jsonl');
   mkdirSync(join(abs, '..'));
-  const size = (): number => { try { return statSync(appendTarget(abs)).size; } catch { return 0; } };
+  const sizeAt = (path: string): number => { try { return statSync(path).size; } catch { return 0; } };
+  const size = (): number => sizeAt(abs);
   return {
     abs, size,
     restart() { states = new PrefixStates(); },
     push(text: string | Buffer, { offset, reset = false, final = true, swap = () => {} }: Push = {}) {
       const body = Buffer.from(text as string);
-      const at = offset ?? (reset ? 0 : size());
+      const at = offset ?? (reset ? 0 : sizeAt(appendTarget(abs)));
       const r = appendMirrorBytes(abs, body, { offset: at, reset, final, now: new Date(clock++), beforeSwap: swap });
       if (r.ok && r.written) states.appended(r.written, body);
       return r;
     },
-    digest: (length = size()) => states.digest(appendTarget(abs), length),
+    digest: (length = size()) => states.digest(abs, length),
     /** The digest is right, and this many whole reads were needed for it. */
     expectReads(count: number) {
       reads.length = 0;
-      expect(this.digest()).toBe(sha(readFileSync(appendTarget(abs))));
+      expect(this.digest()).toBe(sha(readFileSync(abs)));
       expect(reads).toHaveLength(count);
     },
   };
@@ -117,19 +118,16 @@ describe('the digest of a mirror', () => {
     m.expectReads(0);
   });
 
-  it('goes with a rewritten transcript, until that takes the place of the mirror', () => {
+  it('needs one read when a rewritten transcript took the place of the mirror', () => {
     const m = mirror();
     m.push('old\n');
     m.push('new 1\n', { reset: true, final: false });
-    m.expectReads(0);
     m.push('new 2\n', { final: false });
     m.expectReads(0);
     expect(readFileSync(m.abs, 'utf8')).toBe('old\n');
     m.push('new 3\n');
     expect(readFileSync(m.abs, 'utf8')).toBe('new 1\nnew 2\nnew 3\n');
     m.expectReads(1);
-    m.push('once more\n', { reset: true, final: false });
-    m.expectReads(0);
     m.push('at once\n', { reset: true });
     m.expectReads(1);
     m.push('more\n');
@@ -249,8 +247,8 @@ describe('the mirror is read again', () => {
     const m = mirror();
     m.push('old\n');
     expect(() => m.push('new\n', { reset: true, swap: () => { throw new Error('busy'); } })).toThrow('busy');
-    m.expectReads(1);
-    expect(m.size()).toBe(4);
+    m.expectReads(0);
+    expect(readFileSync(m.abs, 'utf8')).toBe('old\n');
   });
 
   it('once a day, also when the hub appends all the time', () => {
@@ -285,9 +283,9 @@ it('random histories: the digest is always the one of the bytes on the disk', ()
   for (let i = 0; i < Number(process.env['RECALL_STEPS'] ?? 1200); i++) {
     const m = files[int(files.length)]!;
     const target = appendTarget(m.abs);
-    const size = m.size();
+    const size = existsSync(target) ? statSync(target).size : 0;
     const op = rnd();
-    if (rnd() < 0.5 && size > 0) { checks++; expect(m.digest(), `step ${i}`).toBe(sha(readFileSync(target))); }
+    if (rnd() < 0.5 && m.size() > 0) { checks++; expect(m.digest(), `step ${i}`).toBe(sha(readFileSync(m.abs))); }
     if (op < 0.6) m.push(bytes(400), { final: rnd() < 0.7 });
     else if (op < 0.7) m.push(bytes(400), { reset: true, final: rnd() < 0.5 });
     else if (op < 0.75) m.push(bytes(50), { offset: size + 1 + int(9) });
@@ -319,9 +317,8 @@ describe('the daemon', () => {
   afterEach(() => { disk.clockStands = false; });
 
   /** A transcript on the satellite, and its pushes: the status, and `!` for a refused prefix. */
-  function satellite() {
-    const sid = randomUUID();
-    const rel = `projects/-w/${sid}.jsonl`;
+  function satellite(rel = `projects/-w/${randomUUID()}.jsonl`) {
+    const sid = rel.split('/').at(-1)!.slice(0, -6);
     const put = async (offset: number, body: string, meta: Parameters<typeof metaHeader>[0] = {}): Promise<string> => {
       const headers = authHeaders(token, { 'x-recall-meta': metaHeader({ final: true, ...meta }) });
       const r = await req(`http://127.0.0.1:${h.port}`, { method: 'PUT', path: appendPath('claude', rel, offset), headers, body });
@@ -361,7 +358,7 @@ describe('the daemon', () => {
     expect(reads).toEqual([]);
   });
 
-  it.each(['fsync', 'fstat'] as const)('forgets a rewritten transcript when it begins again, also when %s fails and the clock stands', async (call) => {
+  it.each(['fsync', 'fstat'] as const)('does not take a rewritten transcript that began again for the one before, also when %s fails and the clock stands', async (call) => {
     const { abs, line, put } = satellite();
     const one = line(1);
     const two = one.replaceAll('1', '2');
@@ -402,8 +399,31 @@ describe('the daemon', () => {
     expect([readFileSync(abs, 'utf8'), readFileSync(`${abs}.incoming`, 'utf8')]).toEqual([old, other]);
   });
 
+  it('sees through two paths of one file', async () => {
+    const { abs, rel, line, put } = satellite();
+    await put(0, line(0));
+    const folder = `projects/-other-${randomUUID()}`;
+    symlinkSync(join(abs, '..'), mirrorFilePath('sat', 'claude', folder), 'dir');
+    const alias = satellite(`${folder}/${rel.split('/').at(-1)}`);
+    let sent = line(0);
+    for (const s of [alias, { put }, { put }, alias, { put }]) {
+      expect(await s.put(sent.length, line(1), { prefix: sha(sent) })).toBe('200');
+      sent += line(1);
+      expect(await s.put(sent.length, line(1), { prefix: sha(sent.replace('0', '9')) })).toBe('409!');
+    }
+    expect(readFileSync(abs, 'utf8')).toBe(sent);
+
+    const one = line(1);
+    const two = one.replaceAll('1', '2');
+    disk.clockStands = true;
+    expect(await put(0, one, { reset: true, final: false })).toBe('200');
+    expect(await alias.put(0, two, { reset: true, final: false })).toBe('200');
+    expect(await put(one.length, line(3), { prefix: sha(one) })).toBe('409!');
+  });
+
   it('writes nothing when the file changed during the comparison', async () => {
-    const changed: Array<[(abs: string) => void, string]> = [[abs => appendFileSync(abs, 'Y'), 'aaaY'], [abs => truncateSync(abs, 1), 'a']];
+    const changed: Array<[(abs: string) => void, string]> = [[abs => appendFileSync(abs, 'Y'), 'aaaY'], [abs => truncateSync(abs, 1), 'a'],
+      [abs => { wait(); writeFileSync(abs, 'bbb'); }, 'bbb'], [abs => { writeFileSync(`${abs}.o`, 'bbb'); renameSync(`${abs}.o`, abs); }, 'bbb']];
     for (const [change, left] of changed) {
       const { abs, put } = satellite();
       mkdirSync(join(abs, '..'), { recursive: true });
@@ -411,6 +431,7 @@ describe('the daemon', () => {
       afterRead.run = () => change(abs);
       try { expect(await put(3, 'X', { prefix: sha('aaa') })).toBe('409'); } finally { afterRead.run = () => {}; }
       expect(readFileSync(abs, 'utf8')).toBe(left);
+      expect(await put(left.length, 'X', { prefix: sha('aaa'.slice(0, left.length)) })).toBe(left === 'a' ? '200' : '409!');
     }
   });
 

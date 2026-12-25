@@ -8,7 +8,7 @@
  * @module recall/file-memory
  */
 
-import { fstatSync, statSync } from 'node:fs';
+import { fstatSync, statSync, type BigIntStats } from 'node:fs';
 
 /** Four months of pushes from four satellites needed 500 to read almost nothing twice. */
 const MAX_FILES = 500;
@@ -32,10 +32,10 @@ export class FileMemory<T> {
   }
 }
 
-/** An append of the hub, as the file itself shows it. */
+/** An append of the hub to a mirror, as the file itself shows it. */
 export interface Written {
   file: string;
-  /** Stamps of the file that took the bytes, before and after them. */
+  /** Stamps of the file, before and after the bytes. */
   before: string;
   after: string;
 }
@@ -44,13 +44,13 @@ export interface Written {
  * Another one after every write, cut or replacement of the file, but for a
  * change of equal size a few milliseconds after the one before: the clock of the
  * file system is that coarse. The daily whole read is there for such a case.
- * Never throws: an append or a read that succeeded must not fail for it.
  */
+export const stampOf = (st: BigIntStats): string => `${st.ino}:${st.size}:${st.ctimeNs}`;
+export const sizeOf = (stamp: string): number => Number(stamp.split(':')[1]);
+
+/** Never throws: an append or a read that succeeded must not fail for its stamp. */
 export function fileStamp(file: string | number): string | null {
   try {
-    const st = typeof file === 'number' ? fstatSync(file, { bigint: true }) : statSync(file, { bigint: true });
-    return `${st.dev}:${st.ino}:${st.size}:${st.ctimeNs}`;
+    return stampOf(typeof file === 'number' ? fstatSync(file, { bigint: true }) : statSync(file, { bigint: true }));
   } catch { return null; }
 }
-
-export const sizeOf = (stamp: string): number => Number(stamp.split(':')[2]);

@@ -18,7 +18,7 @@ import { realpathSync } from 'node:fs';
 import { transcriptVendors } from '../recall/transcript-layout.js';
 import { remoteRoot, transcriptGlob } from '../paths.js';
 import type { MirrorMeta } from '../recall/mirror-meta.js';
-import { fileStamp, sizeOf, type Written } from '../recall/file-memory.js';
+import { fileStamp, sizeOf, stampOf, type Written } from '../recall/file-memory.js';
 import { incomingPath } from '../recall/mirror-reset.js';
 import { type HubVendor, validateRelPath } from './protocol.js';
 import { atomicWriteFile } from './runtime.js';
@@ -134,7 +134,8 @@ export interface AppendOk {
   mtimeInt: number;
   /** The bytes are part of a rewritten transcript that is not complete yet. */
   incoming?: true;
-  /** Absent when it is not known, or when the file did not grow by just these bytes. */
+  /** The append to the mirror itself. Absent for the bytes of a rewritten transcript,
+   *  and when the file did not grow by just the body or its state is not known. */
   written?: Written;
 }
 export interface AppendFail {
@@ -184,7 +185,8 @@ export function appendMirrorBytes(abs: string, body: Buffer, opts: AppendOptions
     writeFileSync(incoming, '');
   }
   const target = opts.reset ? incoming : appendTarget(abs);
-  const current = statSync(target, { throwIfNoEntry: false })?.size ?? 0;
+  const found = statSync(target, { bigint: true, throwIfNoEntry: false });
+  const current = Number(found?.size ?? 0);
   if (opts.offset !== current) return { ok: false, status: 409, size: current, reason: 'offset mismatch' };
   if (current > 0 && opts.samePrefix?.(target) === false) {
     return { ok: false, status: 409, size: current, prefixMismatch: true, reason: 'prefix mismatch' };
@@ -196,9 +198,8 @@ export function appendMirrorBytes(abs: string, body: Buffer, opts: AppendOptions
   try {
     before = fileStamp(fd);
     if (!before) throw new Error(`no state of ${target}`);
-    // Somebody else can have changed the file during the comparison.
     const size = sizeOf(before);
-    if (size !== opts.offset) return { ok: false, status: 409, size, reason: 'offset mismatch' };
+    if (found ? before !== stampOf(found) : size !== 0) return { ok: false, status: 409, size, reason: 'changed during the comparison' };
     let written = 0;
     while (written < body.length) {
       written += writeSync(fd, body, written, body.length - written);
@@ -210,8 +211,10 @@ export function appendMirrorBytes(abs: string, body: Buffer, opts: AppendOptions
   }
   const st = statSync(target);
   const ok: AppendOk = { ok: true, size: st.size, mtimeInt: Math.floor(st.mtimeMs) };
-  if (after && sizeOf(after) === opts.offset + body.length) ok.written = { file: target, before, after };
-  if (target === abs) return ok;
+  if (target === abs) {
+    if (after && sizeOf(after) === opts.offset + body.length) ok.written = { file: abs, before, after };
+    return ok;
+  }
   if (!opts.final) return { ...ok, incoming: true };
   // The old copy gets a second name, so that the path is never without a file.
   if (exists(abs)) {

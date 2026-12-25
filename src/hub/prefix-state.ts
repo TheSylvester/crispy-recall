@@ -3,7 +3,9 @@
  * hub can compare the `prefix` of an append without a read of the whole mirror.
  *
  * It is the same sha256 over the same bytes. A state holds only while nobody
- * but the hub changes the file; in doubt the file is read.
+ * but the hub changes the file; in doubt the file is read. The hub itself only
+ * appends to a mirror or puts another file in its place. An unfinished rewritten
+ * transcript (`.incoming`) has no state, because it can begin again in place.
  *
  * @module hub/prefix-state
  */

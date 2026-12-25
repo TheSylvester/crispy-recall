@@ -21,7 +21,7 @@ import { binDir, dbPath } from '../paths.js';
 import { isScanDue } from '../recall/background-scan.js';
 import { getBinaryPath, getModelPath } from '../recall/embedder.js';
 import { mergeMirrorMeta, readMirrorMeta } from '../recall/mirror-meta.js';
-import { incomingPath, markReset } from '../recall/mirror-reset.js';
+import { markReset } from '../recall/mirror-reset.js';
 import type { ScanResult } from '../recall/mtime-scan.js';
 import { ResumePoints } from '../recall/resume-point.js';
 import {
@@ -385,12 +385,9 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
       // unproved, an unfinished rewritten transcript does not.
       const samePrefix = (file: string): boolean => {
         if (meta.prefix === undefined) return true;
-        const mine = prefixStates.digest(file, offset);
+        const mine = file === abs ? prefixStates.digest(file, offset) : hashFilePrefix(file, offset);
         return mine === meta.prefix || (mine === null && file === abs);
       };
-      // A reset writes this file anew, perhaps with the same size in the same
-      // tick of the clock, and can fail after that.
-      if (meta.reset) prefixStates.take(incomingPath(abs));
       const r = appendMirrorBytes(abs, body.buf, {
         offset, reset: !!meta.reset, final: !!meta.final, now: nowDate, samePrefix,
         beforeSwap: (newFile) => markReset(getDb(dbPath()), abs, newFile),
