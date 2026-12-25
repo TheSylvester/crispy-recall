@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.9 — 2026-12-25
+
+- Hub: a push reads only the new bytes of its transcript, not the whole mirror.
+  In replays of real pushes that took about a tenth of the processor time and
+  a twentieth of the reads, and the stored messages were the same. The hub
+  keeps in memory where it stopped; on any doubt, once a day and after a restart
+  it reads the whole file as before.
+- `hub.log` says for each push how the mirror was read (`mode=tail` or
+  `mode=full` with the reason) and how many bytes.
+
 ## 0.5.8 — 2026-12-25
 
 - Linux without a graphics card: the background embedder looks at the free
