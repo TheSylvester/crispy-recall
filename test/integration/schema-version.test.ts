@@ -11,7 +11,7 @@ import { handleIntegrity } from '../../src/installer/upgrade-migrate.js';
 
 /** Changed on purpose? Raise SCHEMA_VERSION in src/db.ts, else no existing
  *  database gets the change. Then put the new pair here. */
-const KNOWN = { version: 1, schema: '970e2101d3e2e214' };
+const KNOWN = { version: 2, schema: 'a1e6dfb457de0db0' };
 
 let home: string, restore: () => void;
 beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'recall-schema-version-')); restore = _setTestRoot(home); _resetDb(); });

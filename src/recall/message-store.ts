@@ -899,6 +899,9 @@ export function getEmbedVersionStats(): EmbedVersionStats {
   }
 }
 
+/** Literal version and `!=`: only so can SQLite use idx_message_vectors_stale_v3 (db.ts). */
+export const STALE_VECTOR_SQL = `SELECT 1 FROM message_vectors WHERE embed_version != ${EMBED_VERSION} LIMIT 1`;
+
 /**
  * `getEmbedVersionStats().coverage` for the search path, without its join.
  *
@@ -907,7 +910,7 @@ export function getEmbedVersionStats(): EmbedVersionStats {
  */
 export function getEmbedCoverage(): number {
   try {
-    const stale = db().get('SELECT 1 FROM message_vectors WHERE embed_version IS NOT ? LIMIT 1', [EMBED_VERSION]);
+    const stale = db().get(STALE_VECTOR_SQL);
     return stale ? getEmbedVersionStats().coverage : 1;
   } catch {
     return 1; // same fail-safe as getEmbedVersionStats

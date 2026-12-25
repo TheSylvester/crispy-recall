@@ -24,6 +24,7 @@ import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { log } from './log.js';
 import { binDir } from './paths.js';
+import { EMBED_VERSION } from './recall/embed-config.js';
 import Database from 'better-sqlite3';
 
 type RawDatabase = Database.Database;
@@ -739,7 +740,7 @@ export const RETRIEVAL_SCHEMA_DDL = {
  * the DDL: a database that carries it is not touched again
  * (test/integration/schema-version.test.ts guards this).
  */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 const SCHEMA_VERSION_KEY = 'schema_version';
 
 /** SQLite's own counter. Every change of the schema raises it, whoever makes it. */
@@ -831,6 +832,10 @@ function ensureSchema(db: RecallDb): void {
         if (!hasEmbedVersion()) throw e;
       }
     }
+    // Normally empty. Every search asks whether an old vector exists; without
+    // this index the answer "no" reads all vectors.
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_message_vectors_stale_v${EMBED_VERSION}
+             ON message_vectors(embed_version) WHERE embed_version != ${EMBED_VERSION}`);
 
     // ====================================================================
     // embed_queue — messages that may need a vector (recall/embed-queue.ts)

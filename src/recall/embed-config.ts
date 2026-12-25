@@ -16,6 +16,9 @@ export const QUERY_PREFIX = 'search_query: ';
  * 1 = legacy bare (pre-prefix) vectors. 2 = prefixed. Current = 3 (prefixed +
  * adjacency context-enriched embed input). Bumped whenever the embed *input*
  * representation changes so stale-version vectors are transparently re-embedded.
+ * A bump also changes the schema (raise SCHEMA_VERSION in db.ts) and leaves the
+ * index idx_message_vectors_stale_v<old> behind. Drop that one in the attended
+ * install, never in ensureSchema: an older process would build it again.
  */
 export const EMBED_VERSION = 3;
 
