@@ -17,6 +17,7 @@ import { dbPath } from '../paths.js';
 import { classifySession } from '../recall/session-classifier.js';
 import { ingestSessionMessages } from '../recall/message-ingest.js';
 import { sessionIdFromPath } from '../recall/mtime-scan.js';
+import type { ResumePoints } from '../recall/resume-point.js';
 import { upgradeLocalPathKey } from '../recall/project-key.js';
 import { mirrorHostPrefix } from './mirror.js';
 import type { AppendMeta, HubVendor } from './protocol.js';
@@ -41,6 +42,8 @@ export interface PushIngestDeps {
   log: (line: string) => void;
   /** `refusedCollisions++` for the host, and `sid` onto its recent list (D5). */
   onRefused: (host: string, sid: string) => void;
+  /** Where the last push of each mirror ended. Without it every push reads its whole mirror. */
+  resumePoints?: ResumePoints;
 }
 
 export type PushIngestOutcome = 'ingested' | 'refused' | 'failed' | 'skipped';
@@ -112,6 +115,7 @@ export async function runPushIngest(job: PushIngestJob, deps: PushIngestDeps): P
       ...(job.meta.cwd !== undefined ? { projectId: job.meta.cwd } : {}),
       ...(key !== undefined ? { projectKey: key } : {}),
       ...(job.meta.hook !== undefined ? { hook: job.meta.hook } : {}),
+      ...(deps.resumePoints ? { resumePoints: deps.resumePoints } : {}),
     });
   } catch (e) {
     deps.log(`push-ingest-failed host=${job.host} path=${job.rel} err=${(e as Error).message}`);
@@ -139,7 +143,9 @@ export async function runPushIngest(job: PushIngestJob, deps: PushIngestDeps): P
     deps.log(`push-ingest-failed host=${job.host} path=${job.rel} err=watermark: ${(e as Error).message}`);
     return 'failed';
   }
-  deps.log(`push-ingested host=${job.host} path=${job.rel} sid=${result.sessionId} rows=${result.chunksCreated}`);
+  const { read } = result;
+  deps.log(`push-ingested host=${job.host} path=${job.rel} sid=${result.sessionId} rows=${result.chunksCreated}`
+    + (read ? ` mode=${read.mode} read=${read.bytes}${read.reason ? ` reason=${read.reason}` : ''}` : ''));
 
   // 2e. Embed trigger, skipped for subagent hooks and agent leaves.
   if (!job.meta.hook?.isSubagent && result.retrievalClass !== 'agent') {

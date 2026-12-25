@@ -86,46 +86,76 @@ function readRange(fd: number, start: number, end: number): Buffer {
   return out.subarray(0, done);
 }
 
+interface Line {
+  text: string;
+  start: number;
+  /** The byte after the line and its newline. */
+  end: number;
+  /** False for a last line without a newline. */
+  terminated: boolean;
+}
+
 /**
- * Yield each line's text, without its newline. The last line may lack one.
+ * Yield each line from byte `offset` on, without its newline. The last line may
+ * lack one.
  *
  * A line that crosses a chunk is read again as one exact buffer: collecting
  * and joining its chunks would hold the line twice.
  */
-function* readLines(filepath: string): Generator<string> {
+function* readLines(filepath: string, offset: number): Generator<Line> {
   const fd = openSync(filepath, 'r');
   try {
     const chunk = Buffer.allocUnsafe(CHUNK_BYTES);
-    let position = 0;
-    let lineStart = 0;
+    let position = offset;
+    let lineStart = offset;
     for (let n; (n = readSync(fd, chunk, 0, chunk.length, position)) > 0; position += n) {
       const bytes = chunk.subarray(0, n);
       for (let from = 0, i; (i = bytes.indexOf(NEWLINE, from)) >= 0; from = i + 1) {
         // Decode whole lines only, so no multi-byte character is ever split.
-        yield lineStart >= position
+        const text = lineStart >= position
           ? bytes.toString('utf8', from, i)
           : readRange(fd, lineStart, position + i).toString('utf8');
-        lineStart = position + i + 1;
+        const end = position + i + 1;
+        yield { text, start: lineStart, end, terminated: true };
+        lineStart = end;
       }
     }
-    if (lineStart < position) yield readRange(fd, lineStart, position).toString('utf8');
+    if (lineStart < position) {
+      yield { text: readRange(fd, lineStart, position).toString('utf8'), start: lineStart, end: position, terminated: false };
+    }
   } finally {
     closeSync(fd);
   }
 }
 
+/** What a JSONL file holds from a byte offset to its end. */
+export interface JsonlPart<T> {
+  records: T[];
+  /** Where the line of each record begins. */
+  starts: number[];
+  /** Records from lines that end with a newline: all, or all but the last. */
+  complete: number;
+  /** The byte after the last newline. */
+  completeEnd: number;
+  /** The byte after the last one that was read. */
+  end: number;
+}
+
 /**
- * Parse every line of a JSONL file, with image data dropped.
+ * Parse the lines of a JSONL file from `offset`, the beginning of a line, with
+ * image data dropped.
  *
  * Empty lines are skipped. Malformed JSON goes to `onBadLine` and is skipped.
  * Every other failure THROWS, including a single line too long to decode: a
  * skipped line would look like a clean, shorter transcript, so the watermark
  * would advance and a force ingest would delete the rows already indexed.
  */
-export function readJsonlRecords<T>(filepath: string, onBadLine: (error: Error) => void): T[] {
-  const records: T[] = [];
-  for (const line of readLines(filepath)) {
-    const trimmed = line.trim();
+export function readJsonlPart<T>(filepath: string, offset: number, onBadLine: (error: Error) => void): JsonlPart<T> {
+  const part: JsonlPart<T> = { records: [], starts: [], complete: 0, completeEnd: offset, end: offset };
+  for (const { text, start, end, terminated } of readLines(filepath, offset)) {
+    part.end = end;
+    if (terminated) part.completeEnd = end;
+    const trimmed = text.trim();
     if (!trimmed) continue;
     let record: T;
     try {
@@ -135,7 +165,14 @@ export function readJsonlRecords<T>(filepath: string, onBadLine: (error: Error) 
       continue;
     }
     dropImageData(record);
-    records.push(record);
+    part.records.push(record);
+    part.starts.push(start);
+    if (terminated) part.complete++;
   }
-  return records;
+  return part;
+}
+
+/** Every record of a JSONL file (see `readJsonlPart`). */
+export function readJsonlRecords<T>(filepath: string, onBadLine: (error: Error) => void): T[] {
+  return readJsonlPart<T>(filepath, 0, onBadLine).records;
 }

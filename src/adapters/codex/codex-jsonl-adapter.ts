@@ -54,11 +54,13 @@ import { isSystemContextContent } from '../system-context.js';
  *
  * @param records - Parsed JSONL envelopes in file order
  * @param sessionId - Session UUID for entry metadata
+ * @param firstCounter - Entries that earlier records of the file gave: the ids count them
  * @returns Adapted TranscriptEntry[] in chronological order
  */
 export function adaptCodexJsonlRecords(
   records: CodexJsonlEnvelope[],
   sessionId: string,
+  firstCounter = 0,
 ): TranscriptEntry[] {
   // Pass 1: Index output records by call_id for O(1) lookup
   const outputIndex = new Map<string, CodexJsonlEnvelope>();
@@ -78,7 +80,7 @@ export function adaptCodexJsonlRecords(
   const entries: TranscriptEntry[] = [];
   let currentCwd: string | undefined;
   let currentModel: string | undefined;
-  let entryCounter = 0;
+  let entryCounter = firstCounter;
 
   for (const record of records) {
     switch (record.type) {

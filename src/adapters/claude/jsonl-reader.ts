@@ -12,7 +12,7 @@ import * as fs from "fs";
 import * as crypto from "crypto";
 import { log } from '../../log.js';
 import { normalizePath } from '../../url-path-resolver.js';
-import { readJsonlRecords } from '../jsonl-records.js';
+import { readJsonlPart, type JsonlPart } from '../jsonl-records.js';
 
 // ============================================================================
 // Claude JSONL Types (private to this module)
@@ -1014,8 +1014,13 @@ export function readJsonlIncremental(
  * @returns Array of parsed ClaudeTranscriptEntry objects
  */
 export function parseJsonlFile(filepath: string): ClaudeTranscriptEntry[] {
+  return parseJsonlPart(filepath, 0).records;
+}
+
+/** The same from byte `offset`, the beginning of a line. */
+export function parseJsonlPart(filepath: string, offset: number): JsonlPart<ClaudeTranscriptEntry> {
   try {
-    return readJsonlRecords<ClaudeTranscriptEntry>(filepath, (err) => {
+    return readJsonlPart<ClaudeTranscriptEntry>(filepath, offset, (err) => {
       log({ level: 'warn', source: 'claude:jsonl-reader', summary: `Skipping unparseable line: ${err.message}` });
     });
   } catch (error) {

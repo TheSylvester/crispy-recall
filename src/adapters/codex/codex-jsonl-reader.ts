@@ -22,7 +22,7 @@ import * as fs from 'fs';
 import { log } from '../../log.js';
 import * as path from 'path';
 import * as os from 'os';
-import { readJsonlRecords } from '../jsonl-records.js';
+import { readJsonlPart, type JsonlPart } from '../jsonl-records.js';
 import { codexRoot } from '../../recall/transcript-roots.js';
 
 // ============================================================================
@@ -95,8 +95,13 @@ const SESSION_ID_RE = /rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  * @returns Array of parsed envelopes in file order
  */
 export function parseCodexJsonlFile(filepath: string): CodexJsonlEnvelope[] {
+  return parseCodexJsonlPart(filepath, 0).records;
+}
+
+/** The same from byte `offset`, the beginning of a line. */
+export function parseCodexJsonlPart(filepath: string, offset: number): JsonlPart<CodexJsonlEnvelope> {
   try {
-    return readJsonlRecords<CodexJsonlEnvelope>(filepath, (err) => {
+    return readJsonlPart<CodexJsonlEnvelope>(filepath, offset, (err) => {
       log({ level: 'warn', source: 'codex-jsonl-reader', summary: `Skipping unparseable line: ${err.message}` });
     });
   } catch (error) {

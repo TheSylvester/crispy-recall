@@ -23,6 +23,7 @@ import { getBinaryPath, getModelPath } from '../recall/embedder.js';
 import { mergeMirrorMeta, readMirrorMeta } from '../recall/mirror-meta.js';
 import { markReset } from '../recall/mirror-reset.js';
 import type { ScanResult } from '../recall/mtime-scan.js';
+import { ResumePoints } from '../recall/resume-point.js';
 import {
   IngestQueue, runPushIngest, type PushIngestDeps, type PushIngestJob, type PushIngestOutcome,
 } from './ingest-queue.js';
@@ -242,7 +243,9 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
   const runIngest = opts.runIngest ?? runPushIngest;
   const spawnEmbed = opts.spawnEmbed ?? defaultSpawnEmbed;
   const drainCapMs = opts.drainCapMs ?? HUB_DRAIN_CAP_MS;
+  const resumePoints = new ResumePoints();
   const ingestDeps: PushIngestDeps = {
+    resumePoints,
     spawnEmbed,
     log: hubLog,
     onRefused: (host, sid) => {
@@ -396,6 +399,8 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
         offset, reset: !!meta.reset, final: !!meta.final, now: nowDate,
         beforeSwap: (newFile) => markReset(getDb(dbPath()), abs, newFile),
       });
+      // A new file, even where its inode number is the one of a deleted mirror.
+      if (r.ok && offset === 0) resumePoints.drop(abs);
       // M2: MERGE, never clobber. Chunk 2 of a session usually carries no
       // `cwd`/`key` at all (push.ts only re-peeks the head of the file), and
       // writing this append's meta verbatim would drop the key chunk 1

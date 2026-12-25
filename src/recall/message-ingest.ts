@@ -41,6 +41,10 @@ import { readMirror, readsNewFile } from './mirror-reset.js';
 import type {
   MessageRecord, MessageVectorRecord, SessionAliasRecord, SessionProvenanceRecord,
 } from './message-store.js';
+import {
+  ResumeRefused, checkPoint, nextPoint, partReaders, rowsOfPoint,
+  type ResumePoint, type ResumePoints, type RowPosition, type TranscriptPart,
+} from './resume-point.js';
 import { classifySession, type HookContext } from './session-classifier.js';
 import { DOC_PREFIX, EMBED_VERSION, MAX_EMBED_CHARS } from './embed-config.js';
 import { loadEmbedInputs, type UnembeddedMessage } from './embed-queue.js';
@@ -72,6 +76,8 @@ export interface IngestResult {
   /** How the session was classified ('agent' = cold leaf). Callers use this
    *  to skip embed-pending spawns for subagent-only ingests. */
   retrievalClass?: 'hot' | 'agent';
+  /** How the transcript was read, when `resumePoints` were given. */
+  read?: { mode: 'tail' | 'full'; bytes: number; reason?: string };
 }
 
 export interface IngestOptions {
@@ -88,6 +94,9 @@ export interface IngestOptions {
   verbose?: boolean;
   /** Hook-supplied classification evidence (Stop/SubagentStop payload). */
   hook?: HookContext;
+  /** Read a mirror from where the last read ended, and remember where this one
+   *  ends (resume-point.ts). Without it the whole file is read. */
+  resumePoints?: ResumePoints;
 }
 
 // ============================================================================
@@ -283,139 +292,191 @@ export async function ingestSessionMessages(
     }
   };
 
-  // 2. Load entries via vendor-dispatched reader on the given transcript path
-  let rawEntries: TranscriptEntry[];
-  try {
-    rawEntries = loadTranscriptEntries(transcriptPath, vendor, canonicalId);
-  } catch (err) {
-    return { ...loadFailure(canonicalId, err), retrievalClass };
-  }
+  const readPart = partReaders[vendor];
+  const points = mirrored && readPart ? options?.resumePoints : undefined;
+  let bytes = 0;
 
-  if (rawEntries.length === 0) {
-    return storeNothing();
-  }
+  /** Read the transcript, from `point` or from its beginning, and store what it holds. */
+  const ingestFrom = (point?: ResumePoint): IngestResult => {
+    // 2. Load entries via vendor-dispatched reader on the given transcript path
+    let part: TranscriptPart | undefined;
+    let rawEntries: TranscriptEntry[];
+    try {
+      part = points && readPart!(transcriptPath, canonicalId, point);
+      rawEntries = part?.entries ?? loadTranscriptEntries(transcriptPath, vendor, canonicalId);
+    } catch (err) {
+      if (err instanceof ResumeRefused) throw err;
+      return { ...loadFailure(canonicalId, err), retrievalClass };
+    }
+    bytes += part?.bytes ?? 0;
 
-  // 3. Resolve project_id. The Stop hook passes the session cwd explicitly;
-  //    backfill passes nothing, so fall back to the cwd recorded on the
-  //    transcript's own entries (both Claude and Codex adapters carry it).
-  //    Without this fallback every backfilled session lands with a NULL
-  //    project_id and is invisible to project-scoped (default) recall search.
-  const rawProjectId = options?.projectId ?? (layout.cwdInTranscript
-    ? entriesCwd(rawEntries)
-    : evidence?.cwd);
-  const projectId = rawProjectId ? normalizePath(rawProjectId) : null;
+    if (!point && rawEntries.length === 0) {
+      return storeNothing();
+    }
 
-  //    project_key (spec §4.2): repo identity beside the cwd string. An
-  //    explicit key wins (Stop hook, hub push handler) — including an
-  //    explicit `null`, which means "the caller derived nothing" and must
-  //    NOT fall back to a sidecar read or a derivation. For a MIRRORED
-  //    transcript the cwd names a directory that does not exist here, so the
-  //    key comes from the satellite's sidecar and deriveProjectKey is NEVER
-  //    called. Everything else derives locally through the memoized cache.
-  //    A sidecar `path:` key that names a directory THIS machine owns is
-  //    upgraded to the repository identity: a Windows satellite working on a
-  //    WSL repository saw the hub's filesystem through a mount (U3).
-  //    A hub-LOCAL transcript can still carry a `\\wsl$\…` cwd, which derives
-  //    through the vanished-directory branch; the hub may own the POSIX
-  //    directory it names, so upgrade that key too (U3).
-  const localKey = (): string | null => {
-    const k = deriveProjectKey(rawProjectId!).key ?? null;
-    return k !== null && wslUncToPosix(rawProjectId!) ? upgradeLocalPathKey(k) : k;
+    // 3. Resolve project_id. The Stop hook passes the session cwd explicitly;
+    //    backfill passes nothing, so fall back to the cwd recorded on the
+    //    transcript's own entries (both Claude and Codex adapters carry it).
+    //    Without this fallback every backfilled session lands with a NULL
+    //    project_id and is invisible to project-scoped (default) recall search.
+    const rawProjectId = options?.projectId ?? (layout.cwdInTranscript
+      ? point?.cwd ?? entriesCwd(rawEntries)
+      : evidence?.cwd);
+    const projectId = rawProjectId ? normalizePath(rawProjectId) : null;
+
+    //    project_key (spec §4.2): repo identity beside the cwd string. An
+    //    explicit key wins (Stop hook, hub push handler) — including an
+    //    explicit `null`, which means "the caller derived nothing" and must
+    //    NOT fall back to a sidecar read or a derivation. For a MIRRORED
+    //    transcript the cwd names a directory that does not exist here, so the
+    //    key comes from the satellite's sidecar and deriveProjectKey is NEVER
+    //    called. Everything else derives locally through the memoized cache.
+    //    A sidecar `path:` key that names a directory THIS machine owns is
+    //    upgraded to the repository identity: a Windows satellite working on a
+    //    WSL repository saw the hub's filesystem through a mount (U3).
+    //    A hub-LOCAL transcript can still carry a `\\wsl$\…` cwd, which derives
+    //    through the vanished-directory branch; the hub may own the POSIX
+    //    directory it names, so upgrade that key too (U3).
+    const localKey = (): string | null => {
+      const k = deriveProjectKey(rawProjectId!).key ?? null;
+      return k !== null && wslUncToPosix(rawProjectId!) ? upgradeLocalPathKey(k) : k;
+    };
+    const sidecarKey = (): string | null => {
+      const k = sidecar?.key;
+      return k === undefined ? null : upgradeLocalPathKey(k);
+    };
+    const projectKey = rawProjectId
+      ? (options?.projectKey !== undefined
+          ? options.projectKey
+          : (mirrored
+              ? sidecarKey()
+              : localKey()))
+      : null;
+
+    // 4 & 5. One MessageRecord per message. What the next resume point covers
+    //    is kept apart from the end that a later line can still change.
+    const identity = { session_id: canonicalId, project_id: projectId, project_key: projectKey, retrieval_class: retrievalClass };
+    const settledEntries = rawEntries.slice(0, part?.settled);
+    const settled = buildRecords(settledEntries, identity, point?.next ?? { seq: 0 });
+    const open = buildRecords(rawEntries.slice(settledEntries.length), identity, settled.next);
+    const records = [...settled.records, ...open.records];
+
+    if (!point && records.length === 0) {
+      return storeNothing();
+    }
+
+    // 6 & 7. Batch insert messages + provenance/aliases in ONE transaction.
+    // When force is set, the session's existing rows are cleared inside the
+    // SAME transaction as the insert (atomic replace) so a crash can't leave
+    // the session transiently empty in the index.
+    let inserted = 0;
+    const previouslyIndexed = hasSessionMessages(canonicalId);
+    try {
+      inserted = insertMessages(records, {
+        sourceMessageIds: [...settled.sourceIds, ...open.sourceIds],
+        ...(point ? { after: rowsOfPoint(point) } : {}),
+        ...(options?.force ? { replaceSessionId: canonicalId } : {}),
+        ...(options?.correct ? { correct: true } : {}),
+        mirror,
+        provenance,
+        aliases,
+        // Same identity this chunk's own rows get; back-fills the session's
+        // NULL-identity rows atomically with the insert (M2). Runs on every
+        // ingest path — push, sweep, backfill — so a sweep of a mirror whose
+        // sidecar now carries the key repairs rows without a new push.
+        adopt: { sessionId: canonicalId, projectKey, projectId },
+      });
+    } catch (err) {
+      if (err instanceof ResumeRefused) throw err;
+      return {
+        sessionId: canonicalId,
+        chunksCreated: 0,
+        skipped: false,
+        error: `DB insert failed: ${err instanceof Error ? err.message : String(err)}`,
+        retrievalClass,
+      };
+    }
+
+    const next = part && nextPoint(point, part, {
+      file: mirror?.identity ?? null, sessionId: canonicalId, rows: settled.records, next: settled.next,
+      cwd: point?.cwd ?? entriesCwd(settledEntries),
+    });
+    if (next) points!.put(transcriptPath, next);
+
+    if (!previouslyIndexed && inserted < records.length) {
+      log({ source: 'recall:ingest', level: 'warn', summary: `Session ${canonicalId}: ${records.length} records offered, ${inserted} inserted (duplicate message IDs)` });
+    }
+    return {
+      sessionId: canonicalId,
+      chunksCreated: inserted,
+      recordsOffered: records.length,
+      skipped: false,
+      retrievalClass,
+    };
   };
-  const sidecarKey = (): string | null => {
-    const k = sidecar?.key;
-    return k === undefined ? null : upgradeLocalPathKey(k);
-  };
-  const projectKey = rawProjectId
-    ? (options?.projectKey !== undefined
-        ? options.projectKey
-        : (mirrored
-            ? sidecarKey()
-            : localKey()))
-    : null;
 
-  // 4. Strip tool content, filter sub-agent entries and meta boilerplate.
-  //    shouldDropAsMeta whitelists task notifications and cross-session
-  //    messages — those carry real signal despite the isMeta flag.
-  const filtered = stripToolContent(rawEntries);
-  const topLevel = filtered.filter(e => !e.parentToolUseID);
+  if (!points) return ingestFrom();
+  const point = points.take(transcriptPath);
+  let reason = 'no-point';
+  if (point) {
+    try {
+      if (options?.force || options?.correct) throw new ResumeRefused('repair');
+      if (mirror?.reset) throw new ResumeRefused('reset');
+      checkPoint(point, transcriptPath, mirror?.identity ?? null, canonicalId);
+      return { ...ingestFrom(point), read: { mode: 'tail', bytes } };
+    } catch (err) {
+      if (!(err instanceof ResumeRefused)) throw err;
+      reason = err.message;
+    }
+  }
+  return { ...ingestFrom(), read: { mode: 'full', bytes, reason } };
+}
 
-  // 5. Extract text per entry, build MessageRecords
+/**
+ * One MessageRecord per message of `entries`, which begin at `from`. Tool
+ * content, sub-agent entries and meta boilerplate are left out.
+ */
+function buildRecords(
+  entries: TranscriptEntry[],
+  identity: Pick<MessageRecord, 'session_id' | 'project_id' | 'project_key' | 'retrieval_class'>,
+  from: RowPosition,
+): { records: MessageRecord[]; sourceIds: string[]; next: RowPosition } {
+  const topLevel = stripToolContent(entries).filter(e => !e.parentToolUseID);
   const records: MessageRecord[] = [];
+  let { time } = from;
 
-  for (let i = 0; i < topLevel.length; i++) {
-    const entry = topLevel[i]!;
+  topLevel.forEach((entry, i) => {
     // Count meta entries in the stable file-order sequence, even when omitted.
-    if (shouldDropAsMeta(entry)) continue;
+    // shouldDropAsMeta whitelists task notifications and cross-session
+    // messages — those carry real signal despite the isMeta flag.
+    if (shouldDropAsMeta(entry)) return;
 
     // Skip entries without uuid — can't be the PK
-    if (!entry.uuid) continue;
+    if (!entry.uuid) return;
 
     const text = extractEntryText(entry);
-    if (!text) continue;
+    if (!text) return;
 
     // Conversation time from the entry. Without a readable one, that of the
     // message before it, else now. Never NaN: SQLite stores that as NULL, and
     // INSERT OR IGNORE then drops the message without a word.
-    const time = entry.timestamp ? new Date(entry.timestamp).getTime() : NaN;
-    const createdAt = Number.isNaN(time) ? records.at(-1)?.created_at ?? Date.now() : time;
+    const own = entry.timestamp ? new Date(entry.timestamp).getTime() : NaN;
+    if (!Number.isNaN(own)) time = own;
 
     records.push({
+      ...identity,
       message_id: entry.uuid,
-      session_id: canonicalId,
-      message_seq: i,
+      message_seq: from.seq + i,
       message_text: text,
-      project_id: projectId,
-      created_at: createdAt,
+      created_at: time ?? Date.now(),
       message_role: entry.message?.role ?? entry.type ?? null,
-      retrieval_class: retrievalClass,
-      project_key: projectKey,
     });
-  }
+  });
 
-  if (records.length === 0) {
-    return storeNothing();
-  }
-
-  // 6 & 7. Batch insert messages + provenance/aliases in ONE transaction.
-  // When force is set, the session's existing rows are cleared inside the
-  // SAME transaction as the insert (atomic replace) so a crash can't leave
-  // the session transiently empty in the index.
-  let inserted = 0;
-  const previouslyIndexed = hasSessionMessages(canonicalId);
-  try {
-    inserted = insertMessages(records, {
-      sourceMessageIds: topLevel.flatMap(e => e.uuid ? [e.uuid] : []),
-      ...(options?.force ? { replaceSessionId: canonicalId } : {}),
-      ...(options?.correct ? { correct: true } : {}),
-      mirror,
-      provenance,
-      aliases,
-      // Same identity this chunk's own rows get; back-fills the session's
-      // NULL-identity rows atomically with the insert (M2). Runs on every
-      // ingest path — push, sweep, backfill — so a sweep of a mirror whose
-      // sidecar now carries the key repairs rows without a new push.
-      adopt: { sessionId: canonicalId, projectKey, projectId },
-    });
-  } catch (err) {
-    return {
-      sessionId: canonicalId,
-      chunksCreated: 0,
-      skipped: false,
-      error: `DB insert failed: ${err instanceof Error ? err.message : String(err)}`,
-      retrievalClass,
-    };
-  }
-
-  if (!previouslyIndexed && inserted < records.length) {
-    log({ source: 'recall:ingest', level: 'warn', summary: `Session ${canonicalId}: ${records.length} records offered, ${inserted} inserted (duplicate message IDs)` });
-  }
   return {
-    sessionId: canonicalId,
-    chunksCreated: inserted,
-    recordsOffered: records.length,
-    skipped: false,
-    retrievalClass,
+    records,
+    sourceIds: topLevel.flatMap(e => e.uuid ? [e.uuid] : []),
+    next: { seq: from.seq + topLevel.length, time },
   };
 }
 

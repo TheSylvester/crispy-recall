@@ -26,6 +26,7 @@ import { TopN } from './top-n.js';
 import { EMBED_VERSION } from './embed-config.js';
 import { mirrorHostRoot } from './mirror-meta.js';
 import { takeReset, type MirrorRead } from './mirror-reset.js';
+import { ResumeRefused, digestStoredRows } from './resume-point.js';
 import { NEEDS_VECTOR_SQL, dequeueEmbedded, loadEmbedInputs, requeueSession } from './embed-queue.js';
 
 // ============================================================================
@@ -133,6 +134,12 @@ export function insertMessages(
     adopt?: { sessionId: string; projectKey: string | null; projectId: string | null };
     /** Includes omitted meta UUIDs, so old meta rows do not mimic truncation. */
     sourceMessageIds?: string[];
+    /**
+     * The messages are the new end of a transcript, and this is the digest of
+     * the rows before them (resume-point.ts). Throws ResumeRefused and writes
+     * nothing when the session holds other rows. Needs `provenance`.
+     */
+    after?: string;
   },
 ): number {
   if (messages.length === 0 && !opts?.replaceSessionId && !opts?.provenance) return 0;
@@ -172,6 +179,7 @@ export function insertMessages(
     );
     const invalidatedSessions = new Set<string>();
     const sourceIds = new Map<string, Set<string>>();
+    if (opts?.after !== undefined && sessionId) sourceIds.set(sessionId, new Set());
     for (const m of messages) {
       const ids = sourceIds.get(m.session_id) ?? new Set<string>();
       ids.add(m.message_id); ids.add(`session:${m.session_id}:${m.message_id}`);
@@ -198,7 +206,12 @@ export function insertMessages(
       storedRows.set(sid, new Map(stored.map(r => [r.message_id, r.message_seq])));
       // A rotated/truncated source cannot establish a replacement global order.
       // Keep the indexed prefix and append new rows rather than colliding with it.
-      if (stored.some(r => !ids.has(r.message_id))) partialSessions.set(sid, max);
+      const others = stored.filter(r => !ids.has(r.message_id));
+      if (opts?.after !== undefined) {
+        if (digestStoredRows(sid, others) !== opts.after) throw new ResumeRefused('rows');
+      } else if (others.length > 0) {
+        partialSessions.set(sid, max);
+      }
     }
     const inAnySession = d.prepare('SELECT 1 FROM messages WHERE message_id = ?');
     for (const m of messages) {
