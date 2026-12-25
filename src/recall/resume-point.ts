@@ -3,15 +3,15 @@
  * next push needs only the new bytes.
  *
  * A point describes the part of the file before `offset`. It follows from those
- * bytes and the session id alone, never from the database, and it lives in
- * memory only. The hub adds to a mirror or replaces it by another file, so the
- * part stays as it was read. Two more rules make a read from a point store
- * exactly what a read of the whole file stores:
+ * bytes and the session id alone, never from later bytes or the database, and it
+ * lives in memory only. The hub adds to a mirror or replaces it by another file,
+ * so the part stays as it was read. Two more rules make a read from a point
+ * store exactly what a read of the whole file stores:
  *
- *   - Nothing in the new bytes changes what the part gave. A Claude entry stands
- *     alone. A Codex tool call takes its output from anywhere in the file, and
- *     the message ids count the entries, so a call id that occurs on both sides
- *     refuses the point.
+ *   - Nothing in the new bytes changes what the part gives. A Claude entry
+ *     stands alone. A Codex tool call takes its output from anywhere in the
+ *     file, and the message ids count the entries, so a call id that occurs on
+ *     both sides refuses the point.
  *   - The index holds exactly the rows of the part. Another process, a purge or
  *     a second file of the session can change them, so the transaction that
  *     writes compares them (`insertMessages`, option `after`).
@@ -32,7 +32,10 @@ import type { JsonlPart } from '../adapters/jsonl-records.js';
 import type { TranscriptEntry } from '../transcript.js';
 import type { TranscriptVendor } from './transcript-layout.js';
 
-const MAX_POINTS = 2_000;
+/** Ten days of pushes from four satellites needed 500 to read almost nothing twice. */
+const MAX_POINTS = 500;
+/** Ten times as many as the longest known transcript has. */
+const MAX_CALL_IDS = 10_000;
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 /** Where the rows of a transcript go on. */
@@ -61,8 +64,10 @@ export interface ResumePoint {
   fullReadAt: number;
 }
 
-/** The point cannot be used. The message is a short reason for the log. */
-export class ResumeRefused extends Error {}
+/** The point cannot be used, for a short `reason` that goes to the log. */
+export class ResumeRefused extends Error {
+  constructor(readonly reason: string, readonly bytesRead = 0) { super(`resume point refused: ${reason}`); }
+}
 
 /** The points of one daemon, by transcript path. The least recently used go first. */
 export class ResumePoints {
@@ -81,7 +86,10 @@ export class ResumePoints {
     if (this.points.size > MAX_POINTS) this.points.delete(this.points.keys().next().value!);
   }
 
-  drop(path: string): void { this.points.delete(path); }
+  /** Bytes were added at `offset`. Before the end of the part it is no longer what was read. */
+  appendedAt(path: string, offset: number): void {
+    if (offset < (this.points.get(path)?.offset ?? 0)) this.points.delete(path);
+  }
 }
 
 /** Throws when the file or the session is no longer the one of the point. */
@@ -99,13 +107,15 @@ export function checkPoint(point: ResumePoint, path: string, file: string | null
 /** What a transcript holds from a point, or from its beginning, to its end. */
 export interface TranscriptPart {
   entries: TranscriptEntry[];
-  /** So many of the entries belong to the part that the next point covers. */
-  settled: number;
-  /** End of that part. */
-  offset: number;
-  /** Codex: the call ids in it. */
-  callIds: Set<unknown>;
   bytes: number;
+  /** The beginning of it, up to where the next point can be. */
+  settled: {
+    /** What these lines give alone. With an open call or a last line that can
+     *  still change, that is not always the beginning of `entries`. */
+    entries: TranscriptEntry[];
+    end: number;
+    callIds: unknown[];
+  };
 }
 
 interface Format<T> {
@@ -158,17 +168,18 @@ function readPart<T>(format: Format<T>, path: string, sessionId: string, from: R
   const offset = from?.offset ?? 0;
   const firstEntry = from?.entries ?? 0;
   const { records, starts, complete, completeEnd, end } = format.parse(path, offset);
-  if (from && records.some(r => from.callIds.has(format.callId(r)))) throw new ResumeRefused('call-id');
+  const bytes = end - offset;
+  if (from && records.some(r => from.callIds.has(format.callId(r)))) throw new ResumeRefused('call-id', bytes);
 
   const entries = format.adapt(records, sessionId, firstEntry);
-  const settled = format.settle(records, complete);
-  const settledRecords = records.slice(0, settled);
+  const settled = records.slice(0, format.settle(records, complete));
   return {
-    entries,
-    settled: settled === records.length ? entries.length : format.adapt(settledRecords, sessionId, firstEntry).length,
-    offset: starts[settled] ?? completeEnd,
-    callIds: new Set(settledRecords.map(format.callId).filter(id => id !== undefined)),
-    bytes: end - offset,
+    entries, bytes,
+    settled: {
+      entries: settled.length === records.length ? entries : format.adapt(settled, sessionId, firstEntry),
+      end: starts[settled.length] ?? completeEnd,
+      callIds: settled.map(format.callId).filter(id => id !== undefined),
+    },
   };
 }
 
@@ -185,6 +196,14 @@ export const partReaders: Partial<Record<TranscriptVendor, PartReader>> = {
 // ---------------------------------------------------------------------------
 
 type Row = { message_id: string; message_seq: number };
+
+/**
+ * False when a transcript has ids of its own making: one that is not a string,
+ * or that looks like the id the index gives a fork. SQLite and the search for
+ * a free id take those for others.
+ */
+export const hasPlainIds = (rows: Row[]): boolean =>
+  rows.every(({ message_id: id }) => typeof id === 'string' && !id.startsWith('session:'));
 
 const addRow = (hash: Hash, id: string, seq: number): void => { hash.update(`${id}\0${seq}\n`); };
 
@@ -208,17 +227,18 @@ export function digestStoredRows(sessionId: string, rows: Row[]): string {
  */
 export function nextPoint(
   from: ResumePoint | undefined,
-  part: TranscriptPart,
+  { settled }: TranscriptPart,
   read: { file: string | null; sessionId: string; cwd: string | undefined; rows: Row[]; next: RowPosition },
 ): ResumePoint | undefined {
   if (!read.file || !read.cwd || (!from && read.rows.length === 0)) return undefined;
   const rows = from?.rows ?? createHash('sha256');
   for (const row of read.rows) addRow(rows, row.message_id, row.message_seq);
   const callIds = from?.callIds ?? new Set();
-  for (const id of part.callIds) callIds.add(id);
+  for (const id of settled.callIds) callIds.add(id);
+  if (callIds.size > MAX_CALL_IDS) return undefined;
   return {
-    file: read.file, sessionId: read.sessionId, offset: part.offset,
-    entries: (from?.entries ?? 0) + part.settled, next: read.next, rows, cwd: read.cwd, callIds,
+    file: read.file, sessionId: read.sessionId, offset: settled.end,
+    entries: (from?.entries ?? 0) + settled.entries.length, next: read.next, rows, cwd: read.cwd, callIds,
     fullReadAt: from?.fullReadAt ?? Date.now(),
   };
 }

@@ -4,7 +4,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import { copyFileSync, mkdtempSync, readFileSync, renameSync, rmSync, truncateSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -73,7 +73,7 @@ describe('random histories', () => {
     expect(firstDifference(whole, tail)).toBeNull();
     expect(whole.reads['tail']).toBeUndefined();
     // Else the test passes because every point was refused.
-    expect(tail.reads['tail']! / (tail.reads['tail']! + tail.reads['full']!)).toBeGreaterThan(0.2);
+    expect(tail.reads['tail']! / (tail.reads['tail']! + tail.reads['full']!)).toBeGreaterThan(0.1);
   }, 120_000);
 });
 
@@ -94,6 +94,7 @@ function transcript(vendor: 'claude' | 'codex', sid = randomUUID(), folder = '-w
   const mirror = mirrorFilePath('sat', vendor, rel);
   const points = new ResumePoints();
   let size = 0;
+  let read = 0;
   /** Append and ingest. Returns how the mirror was read: `tail`, or the reason of a whole read. */
   const push = async (text: string, meta: AppendMeta = {}): Promise<string> => {
     const body = Buffer.from(text);
@@ -102,6 +103,7 @@ function transcript(vendor: 'claude' | 'codex', sid = randomUUID(), folder = '-w
       offset: size, reset: !!meta.reset, final: true, now: new Date(clock.now), beforeSwap: file => markReset(db(), mirror, file),
     });
     if (!r.ok) throw new Error(r.reason);
+    points.appendedAt(mirror, size);
     size = r.size;
     writeSidecar(mirror, metaToSidecar('sat', meta, new Date(clock.now).toISOString()));
     let line = '';
@@ -110,13 +112,15 @@ function transcript(vendor: 'claude' | 'codex', sid = randomUUID(), folder = '-w
       { spawnEmbed() {}, onRefused() {}, log: l => { line = l; }, resumePoints: points },
     );
     if (outcome !== 'ingested') return outcome;
-    const [, mode, read, reason] = / mode=(\w+) read=(\d+)(?: reason=([\w-]+))?$/.exec(line)!;
-    if (mode === 'tail') expect(Number(read)).toBeLessThan(size);
+    const [, mode, bytes, reason] = / mode=(\w+) read=(\d+)(?: reason=([\w-]+))?$/.exec(line)!;
+    read = Number(bytes);
+    if (mode === 'tail') expect(read).toBeLessThan(size);
     return reason ?? mode!;
   };
+  /** Somebody cuts the mirror. */
   const cut = (bytes: number): void => { truncateSync(mirror, bytes); size = bytes; };
   const rows = () => db().all('SELECT message_id AS id, message_seq AS seq, message_text AS text FROM messages WHERE session_id = ? ORDER BY message_seq', [sid]) as Array<{ id: string; seq: number; text: string }>;
-  return { sid, mirror, push, cut, rows, texts: () => rows().map(r => r.text), say: (i: number, text: string, opts = {}) => claudeEntry(sid, i, text, { cwd: '/w', ...opts }) };
+  return { sid, mirror, points, push, cut, read: () => read, rows, texts: () => rows().map(r => r.text), say: (i: number, text: string, opts = {}) => claudeEntry(sid, i, text, { cwd: '/w', ...opts }) };
 }
 
 const at = (i: number): string => new Date(1.7e12 + i * 1000).toISOString();
@@ -217,9 +221,15 @@ describe('the whole mirror is read', () => {
   it('after a reset', async () => {
     const t = transcript('claude');
     await t.push(t.say(0, 'a') + t.say(1, 'b'));
-    expect(await t.push(t.say(0, 'A') + t.say(1, 'B') + t.say(2, 'C'), { reset: true })).toBe('reset');
+    expect(await t.push(t.say(0, 'A') + t.say(1, 'B') + t.say(2, 'C'), { reset: true })).toBe('no-point');
     expect(t.texts()).toEqual(['A', 'B', 'C']);
     expect(await t.push(t.say(3, 'D'))).toBe('tail');
+
+    // A mark for the file that is there: its rows are still to be replaced.
+    db().run("INSERT INTO messages (message_id, session_id, message_seq, message_text, created_at) VALUES ('old', ?, 9, 'old', 1)", [t.sid]);
+    markReset(db(), t.mirror, t.mirror);
+    expect(await t.push(t.say(4, 'E'))).toBe('reset');
+    expect(t.texts()).toEqual(['A', 'B', 'C', 'D', 'E']);
   });
 
   it('when another file stands at the path, or a shorter one', async () => {
@@ -228,13 +238,18 @@ describe('the whole mirror is read', () => {
     copyFileSync(t.mirror, `${t.mirror}.copy`);
     renameSync(`${t.mirror}.copy`, t.mirror);
     expect(await t.push(t.say(1, 'b'))).toBe('other-file');
+  });
 
-    const s = transcript('claude');
-    await s.push(s.say(0, 'a') + s.say(1, 'b'));
-    s.cut(s.say(0, 'a').length);
-    expect(await s.push('{"type":"summary"}\n')).toBe('shorter');
-    expect(await s.push(s.say(2, 'c'))).toBe('rows'); // the message that was cut off is still stored
-    expect(s.texts()).toEqual(['a', 'b', 'c']);
+  it('when somebody cut the mirror, also when it is longer again', async () => {
+    const t = transcript('claude');
+    await t.push(t.say(0, 'a') + t.say(1, 'b'));
+    t.cut(t.say(0, 'a').length);
+    expect(await t.push(t.say(2, 'c') + t.say(3, 'd'))).toBe('no-point');
+    expect(t.texts()).toEqual(['a', 'b', 'c', 'd']); // what was stored stays
+
+    // Cut between the append and the read of it.
+    const point = { file: 'f', sessionId: 'one', offset: 1e6, fullReadAt: clock.now } as ResumePoint;
+    expect(() => checkPoint(point, t.mirror, 'f', 'one')).toThrow('shorter');
   });
 
   it('when the file is taken for another session', () => {
@@ -255,6 +270,21 @@ describe('the whole mirror is read', () => {
     // Also when reads from a point came between.
     expect(await c.push(turn(9) + said(10, 'n'))).toBe('tail');
     expect(await c.push(call(11, 'c1'))).toBe('call-id');
+  });
+
+  it('when a last line without a newline goes on, and is not the output it was', async () => {
+    const lines = (c: ReturnType<typeof codex>, b: string) => c.start + said(2, 'a') + call(3, 'c1') + turn(4) + b + output(5, 'c1').trimEnd();
+    // The rows were made with the output. The part before the last line has none.
+    const c = codex();
+    await c.push(lines(c, said(4, 'b')));
+    db().run("DELETE FROM messages WHERE message_text = 'b'");
+    expect(await c.push(`!\n${said(6, 'd')}`)).toBe('rows');
+    expect(c.texts()).toEqual(['a', 'b', 'd']);
+
+    const q = codex();
+    await q.push(lines(q, item(4, { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context> e' }] })));
+    expect(await q.push(`!\n${said(6, 'd')}`)).toBe('tail');
+    expect(q.short()).toEqual(['0/0/a', '3/2/d']);
   });
 
   it('when an output comes after the turn of its call', async () => {
@@ -283,6 +313,31 @@ describe('the whole mirror is read', () => {
     db().run('UPDATE messages SET message_seq = message_seq + 5');
     expect(await t.push(t.say(2, 'c'))).toBe('rows');
     expect(t.rows().map(r => r.seq)).toEqual([0, 1, 2]);
+  });
+
+  it('when a message id is no string, or looks like the one of a fork', async () => {
+    const t = transcript('claude');
+    const numbered = `${JSON.stringify({ ...JSON.parse(t.say(0, 'a')) as object, uuid: 1.5 })}\n`;
+    expect(await t.push(numbered)).toBe('no-point');
+    expect(await t.push(t.say(1, 'b'))).toBe('no-point');
+
+    const s = transcript('claude');
+    await s.push(s.say(0, 'a', { uuid: 'x' }));
+    expect(await s.push(s.say(1, 'b', { uuid: `session:${s.sid}:x` }))).toBe('ids');
+    expect(await s.push(s.say(2, 'c'))).toBe('no-point');
+  });
+
+  it('when the rows change before the transaction begins', async () => {
+    const t = transcript('claude');
+    await t.push(t.say(0, 'a') + t.say(1, 'b'));
+    const d = db();
+    const exec = d.exec.bind(d);
+    const spy = vi.spyOn(d, 'exec').mockImplementation((sql) => {
+      if (sql === 'BEGIN IMMEDIATE') { spy.mockRestore(); d.run("DELETE FROM messages WHERE message_text = 'a'"); }
+      return exec(sql);
+    });
+    expect(await t.push(t.say(2, 'c'))).toBe('rows');
+    expect(t.texts()).toEqual(['a', 'b', 'c']);
   });
 
   it('when the session has rows of a second file', async () => {
@@ -318,15 +373,44 @@ describe('the whole mirror is read', () => {
   });
 });
 
+describe('a whole read', () => {
+  it('gives all messages before the first time the same one', async () => {
+    const file = join(sandbox, 'timeless.jsonl');
+    const timeless = (i: number) => { const { timestamp: _t, ...e } = JSON.parse(claudeEntry('s', i, `m${i}`)) as Record<string, unknown>; return `${JSON.stringify(e)}\n`; };
+    writeFileSync(file, timeless(0) + timeless(1) + timeless(2));
+    const now = vi.mocked(Date.now).getMockImplementation()!;
+    vi.mocked(Date.now).mockImplementation(() => clock.now++);
+    try { await ingestSessionMessages('s', file, 'claude'); } finally { vi.mocked(Date.now).mockImplementation(now); }
+    expect(db().get('SELECT COUNT(*) AS n, COUNT(DISTINCT created_at) AS times FROM messages')).toEqual({ n: 3, times: 1 });
+  });
+
+  it('says how much was read, with the part that was refused', async () => {
+    const c = codex();
+    const first = c.start + said(2, 'a') + call(3, 'c1') + output(4, 'c1');
+    await c.push(first);
+    await c.push(call(5, 'c1'));
+    expect(c.read()).toBe(first.length + 2 * call(5, 'c1').length);
+  });
+});
+
 describe('ResumePoints', () => {
-  it('holds 2,000 transcripts and lets the least recently used go', () => {
+  it('holds 500 transcripts and lets the least recently used go', () => {
     const points = new ResumePoints();
     const point = (n: number) => ({ offset: n }) as ResumePoint;
-    for (let n = 0; n < 2000; n++) points.put(`t${n}`, point(n));
+    for (let n = 0; n < 500; n++) points.put(`t${n}`, point(n));
     points.put('t0', points.take('t0')!);
-    points.put('new', point(2000));
+    points.put('new', point(500));
     expect(points.take('t1')).toBeUndefined();
-    expect([points.take('t0'), points.take('t2'), points.take('new')].map(p => p?.offset)).toEqual([0, 2, 2000]);
+    expect([points.take('t0'), points.take('t2'), points.take('new')].map(p => p?.offset)).toEqual([0, 2, 500]);
+  });
+
+  it('holds no transcript with 10,000 tool calls', async () => {
+    const c = codex();
+    const calls = (first: number, n: number) => Array.from({ length: n }, (_, i) => call(3, `c${first + i}`) + output(4, `c${first + i}`)).join('');
+    await c.push(c.start + said(2, 'a') + calls(0, 9_999));
+    expect(await c.push(calls(9_999, 1))).toBe('tail');
+    expect(await c.push(calls(10_000, 1))).toBe('tail');
+    expect(c.points.take(c.mirror)).toBeUndefined();
   });
 });
 

@@ -399,8 +399,8 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
         offset, reset: !!meta.reset, final: !!meta.final, now: nowDate,
         beforeSwap: (newFile) => markReset(getDb(dbPath()), abs, newFile),
       });
-      // A new file, even where its inode number is the one of a deleted mirror.
-      if (r.ok && offset === 0) resumePoints.drop(abs);
+      // A mirror that was deleted or cut by hand is shorter than what was read.
+      if (r.ok) resumePoints.appendedAt(abs, offset);
       // M2: MERGE, never clobber. Chunk 2 of a session usually carries no
       // `cwd`/`key` at all (push.ts only re-peeks the head of the file), and
       // writing this append's meta verbatim would drop the key chunk 1

@@ -42,7 +42,7 @@ import type {
   MessageRecord, MessageVectorRecord, SessionAliasRecord, SessionProvenanceRecord,
 } from './message-store.js';
 import {
-  ResumeRefused, checkPoint, nextPoint, partReaders, rowsOfPoint,
+  ResumeRefused, checkPoint, hasPlainIds, nextPoint, partReaders, rowsOfPoint,
   type ResumePoint, type ResumePoints, type RowPosition, type TranscriptPart,
 } from './resume-point.js';
 import { classifySession, type HookContext } from './session-classifier.js';
@@ -353,17 +353,17 @@ export async function ingestSessionMessages(
               : localKey()))
       : null;
 
-    // 4 & 5. One MessageRecord per message. What the next resume point covers
-    //    is kept apart from the end that a later line can still change.
+    // 4 & 5. One MessageRecord per message
     const identity = { session_id: canonicalId, project_id: projectId, project_key: projectKey, retrieval_class: retrievalClass };
-    const settledEntries = rawEntries.slice(0, part?.settled);
-    const settled = buildRecords(settledEntries, identity, point?.next ?? { seq: 0 });
-    const open = buildRecords(rawEntries.slice(settledEntries.length), identity, settled.next);
-    const records = [...settled.records, ...open.records];
+    const start = point?.next ?? { seq: 0 };
+    const all = buildRecords(rawEntries, identity, start);
+    const { records } = all;
 
     if (!point && records.length === 0) {
       return storeNothing();
     }
+    const plainIds = !points || hasPlainIds(records);
+    if (point && !plainIds) throw new ResumeRefused('ids');
 
     // 6 & 7. Batch insert messages + provenance/aliases in ONE transaction.
     // When force is set, the session's existing rows are cleared inside the
@@ -373,7 +373,7 @@ export async function ingestSessionMessages(
     const previouslyIndexed = hasSessionMessages(canonicalId);
     try {
       inserted = insertMessages(records, {
-        sourceMessageIds: [...settled.sourceIds, ...open.sourceIds],
+        sourceMessageIds: all.sourceIds,
         ...(point ? { after: rowsOfPoint(point) } : {}),
         ...(options?.force ? { replaceSessionId: canonicalId } : {}),
         ...(options?.correct ? { correct: true } : {}),
@@ -397,11 +397,14 @@ export async function ingestSessionMessages(
       };
     }
 
-    const next = part && nextPoint(point, part, {
-      file: mirror?.identity ?? null, sessionId: canonicalId, rows: settled.records, next: settled.next,
-      cwd: point?.cwd ?? entriesCwd(settledEntries),
-    });
-    if (next) points!.put(transcriptPath, next);
+    if (part && plainIds) {
+      const { entries } = part.settled;
+      const { records: rows, next } = entries === rawEntries ? all : buildRecords(entries, identity, start);
+      const nextOne = nextPoint(point, part, {
+        file: mirror?.identity ?? null, sessionId: canonicalId, rows, next, cwd: point?.cwd ?? entriesCwd(entries),
+      });
+      if (nextOne) points!.put(transcriptPath, nextOne);
+    }
 
     if (!previouslyIndexed && inserted < records.length) {
       log({ source: 'recall:ingest', level: 'warn', summary: `Session ${canonicalId}: ${records.length} records offered, ${inserted} inserted (duplicate message IDs)` });
@@ -426,7 +429,8 @@ export async function ingestSessionMessages(
       return { ...ingestFrom(point), read: { mode: 'tail', bytes } };
     } catch (err) {
       if (!(err instanceof ResumeRefused)) throw err;
-      reason = err.message;
+      reason = err.reason;
+      bytes += err.bytesRead;
     }
   }
   return { ...ingestFrom(), read: { mode: 'full', bytes, reason } };
@@ -444,6 +448,7 @@ function buildRecords(
   const topLevel = stripToolContent(entries).filter(e => !e.parentToolUseID);
   const records: MessageRecord[] = [];
   let { time } = from;
+  let now: number | undefined;
 
   topLevel.forEach((entry, i) => {
     // Count meta entries in the stable file-order sequence, even when omitted.
@@ -468,7 +473,7 @@ function buildRecords(
       message_id: entry.uuid,
       message_seq: from.seq + i,
       message_text: text,
-      created_at: time ?? Date.now(),
+      created_at: time ?? (now ??= Date.now()),
       message_role: entry.message?.role ?? entry.type ?? null,
     });
   });

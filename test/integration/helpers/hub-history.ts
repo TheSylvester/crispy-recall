@@ -7,17 +7,17 @@
  * HTTP. The caller owns the sandbox root and the clock.
  */
 import { createHash } from 'node:crypto';
-import { rmSync } from 'node:fs';
+import { rmSync, truncateSync, utimesSync } from 'node:fs';
 import { basename } from 'node:path';
 import { getDb } from '../../../src/db.js';
 import { dbPath } from '../../../src/paths.js';
 import { mergeMirrorMeta, readMirrorMeta } from '../../../src/recall/mirror-meta.js';
-import { markReset, pendingResets } from '../../../src/recall/mirror-reset.js';
+import { fileIdentity, markReset, pendingResets } from '../../../src/recall/mirror-reset.js';
 import { ingestSessionMessages, type IngestOptions } from '../../../src/recall/message-ingest.js';
 import { runPurgeMeta } from '../../../src/recall/purge-meta.js';
 import type { ResumePoints } from '../../../src/recall/resume-point.js';
 import { runPushIngest, type PushIngestDeps, type PushIngestJob } from '../../../src/hub/ingest-queue.js';
-import { appendMirrorBytes, mirrorFilePath, writeSidecar } from '../../../src/hub/mirror.js';
+import { appendMirrorBytes, appendTarget, mirrorFilePath, writeSidecar } from '../../../src/hub/mirror.js';
 import { metaToSidecar, type AppendMeta } from '../../../src/hub/protocol.js';
 import { runMirrorSweep } from '../../../src/hub/sweep.js';
 
@@ -190,7 +190,10 @@ export async function runHistory({ seed, steps, newPoints, clock }: HistoryOptio
   function push(s: Source): void {
     if (s.pushed >= s.bytes.length) return;
     const start = s.pushed;
-    const end = rnd() < 0.15 ? start + 1 + int(s.bytes.length - start) : s.bytes.length;
+    const chance = rnd();
+    const end = chance < 0.15 ? start + 1 + int(s.bytes.length - start)
+      : chance < 0.3 ? Math.max(start + 1, s.bytes.length - 1) // a whole line, but its newline
+      : s.bytes.length;
     const cuts = rnd() < 0.2 && end - start > 4 ? [start + 1 + int(end - start - 1), end] : [end];
     let offset = start;
     for (const cut of cuts) {
@@ -208,15 +211,31 @@ export async function runHistory({ seed, steps, newPoints, clock }: HistoryOptio
         beforeSwap: file => markReset(db, s.mirror, file),
       });
       if (!r.ok) throw new Error(`append: ${JSON.stringify(r)}`);
-      if (offset === 0) points?.drop(s.mirror);
+      points?.appendedAt(s.mirror, offset);
+      utimesSync(appendTarget(s.mirror), clock.now / 1000, clock.now / 1000);
       writeSidecar(s.mirror, mergeMirrorMeta(readMirrorMeta(s.mirror), metaToSidecar(HOST, meta, new Date(clock.now).toISOString())));
       if (!r.incoming && (final || body.at(-1) === 0x0a)) {
-        jobs.push({ host: HOST, vendor: s.vendor, rel: s.rel, abs: s.mirror, mtimeInt: r.mtimeInt, size: r.size, meta });
+        jobs.push({ host: HOST, vendor: s.vendor, rel: s.rel, abs: s.mirror, mtimeInt: clock.now, size: r.size, meta });
       }
       offset = cut;
     }
     s.rewritten = false;
     s.pushed = end;
+    // The line that was sent without its newline goes on, and is no JSON any more.
+    if (chance >= 0.15 && end === s.bytes.length - 1 && rnd() < 0.4) s.bytes = Buffer.concat([s.bytes.subarray(0, end), Buffer.from('!\n')]);
+  }
+
+  /** Somebody cuts the mirror, and other lines come after what is left. */
+  function cut(s: Source): void {
+    if (s.pushed === 0 || pendingResets(db).has(s.mirror)) return;
+    const lineEnds = [...s.bytes.subarray(0, s.pushed).entries()].filter(([, byte]) => byte === 0x0a).map(([i]) => i + 1);
+    if (lineEnds.length < 2) return;
+    s.pushed = lineEnds[Math.max(0, lineEnds.length - 1 - int(4))]!;
+    s.bytes = s.bytes.subarray(0, s.pushed);
+    truncateSync(s.mirror, s.pushed);
+    writeTurn(s);
+    writeTurn(s);
+    push(s);
   }
 
   /**
@@ -257,7 +276,8 @@ export async function runHistory({ seed, steps, newPoints, clock }: HistoryOptio
   async function step(s: Source): Promise<string> {
     const r = rnd();
     if (r < 0.6) { writeTurn(s); if (rnd() < 0.8) push(s); return 'push'; }
-    if (r < 0.62 && s.pushed > 0) { rewrite(s); return 'rewrite'; }
+    if (r < 0.615 && s.pushed > 0) { rewrite(s); return 'rewrite'; }
+    if (r < 0.625) { cut(s); return 'cut'; }
     if (r < 0.66) { await ingestElsewhere(s); return 'other process'; }
     if (r < 0.675) { await runPurgeMeta(); return 'purge meta'; }
     if (r < 0.69) { deleteRows(s); return 'delete rows'; }
@@ -270,14 +290,17 @@ export async function runHistory({ seed, steps, newPoints, clock }: HistoryOptio
     return 'nothing';
   }
 
-  const digest = (sql: string): string => createHash('sha256').update(JSON.stringify(db.all(sql))).digest('hex').slice(0, 12);
+  const hash = (rows: unknown): string => createHash('sha256').update(JSON.stringify(rows)).digest('hex').slice(0, 12);
+  const digest = (sql: string): string => hash(db.all(sql));
+  /** Each mark, and whether it names the file that is there. The inode itself is chance. */
+  const resets = () => db.all("SELECT substr(key, 14) AS path, value FROM schema_meta WHERE key LIKE 'mirror_reset:%' ORDER BY key")
+    .map(({ path, value }) => [path, value === fileIdentity(path as string)]);
   const picture = (): string => [
     `messages=${digest('SELECT rowid, * FROM messages ORDER BY rowid')}`,
     `provenance=${digest('SELECT * FROM session_provenance ORDER BY session_id')}`,
     `aliases=${digest('SELECT * FROM session_aliases ORDER BY alias_id')}`,
-    // Without the file time, which is the real clock's.
-    `watermarks=${digest('SELECT transcript_path, last_size, vendor FROM ingest_watermark ORDER BY transcript_path')}`,
-    `resets=${digest("SELECT key FROM schema_meta WHERE key LIKE 'mirror_reset:%' ORDER BY key")}`,
+    `watermarks=${digest('SELECT * FROM ingest_watermark ORDER BY transcript_path')}`,
+    `resets=${hash(resets())}`,
     `vectors=${digest('SELECT message_id FROM message_vectors ORDER BY message_id')}`,
     `queue=${digest('SELECT * FROM embed_queue ORDER BY message_id')}`,
     `search=${digest("SELECT rowid, rank FROM messages_fts WHERE messages_fts MATCH 'hello OR ok' ORDER BY rank, rowid")}`,
