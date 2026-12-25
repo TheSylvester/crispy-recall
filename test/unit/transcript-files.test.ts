@@ -1,6 +1,7 @@
 /**
  * The directory walk must give exactly the paths that `glob` gave: they are the
- * watermark keys, so another spelling would ingest every transcript again.
+ * watermark keys, so another spelling would ingest every transcript again. The
+ * order must be the same too: the first of two copies or forks wins.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { globSync } from 'glob';
@@ -31,7 +32,7 @@ afterEach(() => {
 });
 
 describe('transcriptFiles', () => {
-  it.each(transcriptVendors)('gives what glob gives for %s', (vendor) => {
+  it.each(transcriptVendors)('gives what glob gives for %s, in its order', (vendor) => {
     for (const top of ['projects', 'sessions']) {
       file(top, 'top.jsonl');
       file(top, 'a', 'one.jsonl');
@@ -60,9 +61,9 @@ describe('transcriptFiles', () => {
     }
 
     const { prefix, pattern } = layouts[vendor];
-    const expected = globSync(transcriptGlob(root, prefix, pattern), { nodir: true }).sort();
+    const expected = globSync(transcriptGlob(root, prefix, pattern), { nodir: true });
     expect(expected.length).toBeGreaterThan(0);
-    expect(transcriptFiles({ vendor, root }).sort()).toEqual(expected);
+    expect(transcriptFiles({ vendor, root })).toEqual(expected);
   });
 
   it('gives nothing for a root that is not there', () => {

@@ -9,6 +9,11 @@
  * folder still matches, so a link cycle is no trap. Letter case counts except on
  * macOS and Windows.
  *
+ * The order is that of `globSync`: the files of a folder first, then its
+ * subfolders, both from the last directory entry to the first. It decides which
+ * of two copies of a session is listed, and which of two forks is ingested first
+ * and keeps the plain message id.
+ *
  * @module recall/transcript-files
  */
 
@@ -38,7 +43,7 @@ function walk(dir: string, segments: string[], files: string[]): void {
   let entries: Dirent[];
   try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
   const folders: Array<[path: string, segments: string[]]> = [];
-  for (const entry of entries) {
+  for (const entry of entries.reverse()) {
     if (entry.name.startsWith('.')) continue;
     const path = join(dir, entry.name);
     const isFolder = entry.isDirectory();
@@ -50,7 +55,6 @@ function walk(dir: string, segments: string[], files: string[]): void {
     if (globstar && isFolder) folders.push([path, segments]);
     if (globstar && isLink) folders.push([path, segments.slice(1)]);
   }
-  // The files of a folder first, then what lies deeper.
   for (const [path, rest] of folders) walk(path, rest, files);
 }
 

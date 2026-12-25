@@ -55,7 +55,9 @@ export async function scanIfDue(): Promise<boolean> {
   try {
     await mtimeScan();
   } finally {
-    pauseJob(getDb(dbPath()), JOB, Math.min(PAUSE_FACTOR * (Date.now() - start), MAX_PAUSE_MS));
+    // One millisecond at least: a pause of zero would let the caller scan again without end.
+    const length = Math.max(Date.now() - start, 1);
+    pauseJob(getDb(dbPath()), JOB, Math.min(PAUSE_FACTOR * length, MAX_PAUSE_MS));
   }
   return true;
 }

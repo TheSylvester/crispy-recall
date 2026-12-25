@@ -82,7 +82,7 @@ describe.skipIf(process.platform === 'win32')('embed-pending progress', () => {
   const missed = (id: string) => writeFileSync(join(home, `claude/projects/test/${id}.jsonl`), missedTurn(id));
   const missedTurn = (id: string) => JSON.stringify({ type: 'user', uuid: id, message: { role: 'user', content: 'a turn that no hook saw '.repeat(4) } }) + '\n';
 
-  it('scans the transcripts when a scan is due, and pauses ten times as long', () => {
+  it('scans the transcripts when a scan is due, and pauses after it', () => {
     missed('one');
     expect(run(false, undefined, { scanPauseMs: 20_000 }).status).toBe(0);
     expect(vectorIds()).toEqual([]);

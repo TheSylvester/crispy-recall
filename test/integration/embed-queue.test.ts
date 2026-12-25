@@ -201,15 +201,16 @@ describe('the queue finds what the full search finds', () => {
     withoutFullCheck();
     const d = db();
     const all = d.all;
-    const plans: string[] = [];
+    const plans: string[][] = [];
     d.all = (sql, params) => {
-      plans.push(...all(`EXPLAIN QUERY PLAN ${sql}`, params).map(r => r.detail as string));
+      plans.push(all(`EXPLAIN QUERY PLAN ${sql}`, params).map(r => r.detail as string));
       return all(sql, params);
     };
     try { expect(getUnembeddedMessages(80)).toHaveLength(2); } finally { d.all = all; }
-    expect(plans.join('\n')).toMatch(/SEARCH q USING COVERING INDEX idx_embed_queue_created_at/);
-    expect(plans.filter(p => /^SCAN (m|mv|p|messages|message_vectors)\b/.test(p))).toEqual([]);
-    expect(plans.join('\n').split('idx_embed_queue_created_at')[0]).not.toContain('TEMP B-TREE');
+    expect(plans.flat().filter(p => /^SCAN (m|mv|p|messages|message_vectors)\b/.test(p))).toEqual([]);
+    // The index gives the order: a sort would read the whole queue for each page.
+    const [queuePlan] = plans.filter(plan => plan.some(p => /SEARCH q USING COVERING INDEX idx_embed_queue_created_at/.test(p)));
+    expect(queuePlan!.join('\n')).not.toMatch(/TEMP B-TREE FOR .*ORDER BY/);
   });
 });
 

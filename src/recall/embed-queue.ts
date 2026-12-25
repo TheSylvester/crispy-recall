@@ -139,8 +139,8 @@ function readQueue(limit: number): UnembeddedMessage[] {
       // these rows, and what stays is passed over again by the next read.
       try { dropUnneeded(unneeded); } catch { mayDrop = false; }
     }
-    const waiting = loadEmbedInputs(page.filter(r => r.needs_vector).slice(0, limit).map(r => r.message_id));
-    if (waiting.length > 0) return waiting;
+    const waiting = loadEmbedInputs(page.filter(r => r.needs_vector).map(r => r.message_id));
+    if (waiting.length > 0) return waiting.slice(0, limit);
   }
 }
 
