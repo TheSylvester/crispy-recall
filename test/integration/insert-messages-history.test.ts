@@ -13,7 +13,7 @@ import { _setTestRoot, dbPath } from '../../src/paths.js';
 import { _resetDb, getDb } from '../../src/db.js';
 import { insertMessages } from '../../src/recall/message-store.js';
 
-const FROZEN = ['66beed89b7d34925', 'd3038484bb4b3803', '66b12f2a7e16eeae', 'dc5c31b1711565c5', '550770f86d673cc0', '4476f1f46371b6d7'];
+const FROZEN = ['9ec996639a684057', 'aaaee22421809e84', '50f91cee59eb4745', '08f40a15e57d0d7a', 'dd5f5a6f10f8e482', '69f3ea6f4c470ac3'];
 
 let home: string, restore: () => void;
 beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'recall-history-')); restore = _setTestRoot(home); _resetDb(); });
@@ -78,7 +78,8 @@ it('gives the same tables after every step', () => {
       db.all('SELECT message_id FROM message_vectors ORDER BY 1'),
       db.all('SELECT * FROM embed_queue ORDER BY message_id'),
       db.all('SELECT session_id, vendor, kind, transcript_path FROM session_provenance ORDER BY 1'),
-      db.all(`SELECT rowid, rank FROM messages_fts WHERE messages_fts MATCH 'word3 OR changed' ORDER BY rank, rowid`),
+      // Rounded: the last digits of a rank are those of the system's logarithm.
+      db.all(`SELECT rowid, round(rank, 6) AS rank FROM messages_fts WHERE messages_fts MATCH 'word3 OR changed' ORDER BY 2, 1`),
     ]));
     if (step % 250 === 0) hashes.push(hash.copy().digest('hex').slice(0, 16));
   }

@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { platform, tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 
 const calls = vi.hoisted(() => [] as Array<{ timeout?: number; killSignal?: string }>);
@@ -44,7 +44,8 @@ it('bounds every one-shot child, a longer batch more generously', async () => {
   expectLimit(5_000);
 });
 
-it('gives a repeat only the time that is left, and no repeat after the limit', async () => {
+// Only Linux sizes the context, and only a sized child is repeated (contextFor).
+it.skipIf(platform() !== 'linux')('gives a repeat only the time that is left, and no repeat after the limit', async () => {
   const now = Date.now();
   let passed = 0;
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => now + passed);
