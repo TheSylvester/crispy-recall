@@ -22,7 +22,15 @@ import { appendPath, authHeaders, claudeEntry, metaHeader, req } from './helpers
 import { runHistory, type History } from './helpers/hub-history.js';
 
 // The histories append thousands of times, and none of them loses power.
-vi.mock('node:fs', async (original) => ({ ...(await original<typeof import('node:fs')>()), fsyncSync() {} }));
+const unreadable = vi.hoisted(() => ({ path: '' }));
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>();
+  const statSync = (...args: Parameters<typeof fs.statSync>) => {
+    if (args[0] === unreadable.path) throw new Error('EIO');
+    return fs.statSync(...args);
+  };
+  return { ...fs, fsyncSync() {}, statSync };
+});
 // One warning for each broken line of the histories.
 vi.mock('../../src/log.js', () => ({ log() {} }));
 
@@ -271,6 +279,26 @@ describe('the whole mirror is read', () => {
     expect(t.points.take(t.mirror)).toBeUndefined();
   });
 
+  it('after an append whose file state cannot be read, and the append still counts', async () => {
+    const t = transcript('claude');
+    await t.push(t.say(0, 'a'));
+    try {
+      expect(t.points.append(t.mirror, () => { unreadable.path = t.mirror; return 'done'; })).toBe('done');
+    } finally { unreadable.path = ''; }
+    expect(t.points.take(t.mirror)).toBeUndefined();
+  });
+
+  it('after a read that no point can describe, and the read still counts', async () => {
+    const t = transcript('claude');
+    await t.push(t.say(0, 'a'));
+    // As text both ids are the same, so the second message is not stored again.
+    const deep = `${'{"a":'.repeat(10_000)}1${'}'.repeat(10_000)}`;
+    const nested = t.say(3, 'd', { uuid: 'DEEP' }).replace('"DEEP"', deep);
+    expect(await t.push(t.say(1, 'b', { uuid: `session:${t.sid}:[object Object]` }) + t.say(2, 'c') + nested)).toBe('tail');
+    expect(t.texts()).toEqual(['a', 'c', 'b']); // a repeated id moves its message to the later place
+    expect(t.points.take(t.mirror)).toBeUndefined();
+  });
+
   it('when the file is taken for another session', async () => {
     const t = transcript('claude');
     await t.push(t.say(0, 'a'));
@@ -362,11 +390,12 @@ describe('the whole mirror is read', () => {
     });
 
     it('an id that reads like two rows, or that SQLite cannot hold', async () => {
-      for (const [ids, odd] of [[['a', 'b'], 'a\u00000\nb'], [['\ud800'], '\ufffd']] as const) {
+      // The odd row has the place of the last one it stands for.
+      for (const [ids, odd, before] of [[['a', 'b'], 'a\u00000\nb', 1], [['\ud800'], '\ufffd', 0]] as const) {
         const [one, two] = pair();
         await two.push(meta(two, 'old'));
         await one.push(ids.map((uuid, i) => one.say(i, `text ${i}`, { uuid })).join(''));
-        await two.push(meta(two, 'new') + two.say(1, 'odd', { uuid: odd }), { reset: true });
+        await two.push(meta(two, 'new').repeat(before) + two.say(1, 'odd', { uuid: odd }), { reset: true });
         expect(await one.push(one.say(3, 'c'))).toBe('rows');
         expect(one.texts()).toEqual(expect.arrayContaining(['text 0', 'odd', 'c']));
       }

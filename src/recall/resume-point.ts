@@ -75,10 +75,13 @@ export class ResumeRefused extends Error {
  * Another one after every write, cut or replacement of the file, but for a
  * change of equal size a few milliseconds after the one before: the clock of the
  * file system is that coarse. The daily whole read is there for such a case.
+ * Never throws: an append or a read that succeeded must not fail for its point.
  */
 function fileStamp(path: string): string | null {
-  const st = statSync(path, { bigint: true, throwIfNoEntry: false });
-  return st ? `${st.dev}:${st.ino}:${st.size}:${st.ctimeNs}` : null;
+  try {
+    const st = statSync(path, { bigint: true });
+    return `${st.dev}:${st.ino}:${st.size}:${st.ctimeNs}`;
+  } catch { return null; }
 }
 
 /** The points of one daemon, by transcript path. The least recently used go first. */
@@ -108,7 +111,8 @@ export class ResumePoints {
     const file = fileIdentity(path);
     const known = point?.stamp === fileStamp(path);
     const result = write();
-    if (point && known && fileIdentity(path) === file) this.put(path, { ...point, stamp: fileStamp(path)! });
+    const stamp = fileStamp(path);
+    if (point && known && stamp && fileIdentity(path) === file) this.put(path, { ...point, stamp });
     return result;
   }
 }

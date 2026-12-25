@@ -396,12 +396,14 @@ export async function ingestSessionMessages(
     }
 
     if (part) {
-      const { entries } = part.settled;
-      const { records: rows, next } = entries === rawEntries ? all : buildRecords(entries, identity, start);
-      const nextOne = nextPoint(point, part, {
-        sessionId: canonicalId, rows, next, cwd: point?.cwd ?? entriesCwd(entries),
-      });
-      if (nextOne) points!.put(transcriptPath, nextOne);
+      try {
+        const { entries } = part.settled;
+        const { records: rows, next } = entries === rawEntries ? all : buildRecords(entries, identity, start);
+        const nextOne = nextPoint(point, part, {
+          sessionId: canonicalId, rows, next, cwd: point?.cwd ?? entriesCwd(entries),
+        });
+        if (nextOne) points!.put(transcriptPath, nextOne);
+      } catch { /* the messages are stored; the next push reads the whole mirror */ }
     }
 
     if (!previouslyIndexed && inserted < records.length) {
