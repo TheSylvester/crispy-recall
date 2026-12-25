@@ -8,7 +8,7 @@
  * a read of the whole file stores:
  *
  *   - The part is still what was read: only the hub's own appends have changed
- *     the file since (`ResumePoints.append`).
+ *     the file since (`ResumePoints.appended`).
  *   - Nothing in the new bytes changes what the part gives. A Claude entry
  *     stands alone. A Codex tool call takes its output from anywhere in the
  *     file, and the message ids count the entries, so a call id that occurs on
@@ -30,7 +30,7 @@ import { adaptCodexJsonlRecords } from '../adapters/codex/codex-jsonl-adapter.js
 import { parseCodexJsonlPart, type CodexJsonlEnvelope } from '../adapters/codex/codex-jsonl-reader.js';
 import type { JsonlPart } from '../adapters/jsonl-records.js';
 import type { TranscriptEntry } from '../transcript.js';
-import { FileMemory, fileStamp, MAX_AGE_MS, sameFile } from './file-memory.js';
+import { FileMemory, fileStamp, MAX_AGE_MS, type Written } from './file-memory.js';
 import type { TranscriptVendor } from './transcript-layout.js';
 
 /** Ten times as many as the longest known transcript has. */
@@ -69,18 +69,10 @@ export class ResumeRefused extends Error {
 
 /** The points of one daemon. A point is put back only after its rows are stored. */
 export class ResumePoints extends FileMemory<ResumePoint> {
-  /**
-   * Run an append of the hub to the file at `path`. Its point stays valid when
-   * nobody else has changed the file since, and the append does not fail or put
-   * another file in its place.
-   */
-  append<T>(path: string, write: () => T): T {
-    const point = this.take(path);
-    const before = fileStamp(path);
-    const result = write();
-    const stamp = fileStamp(path);
-    if (point && stamp && point.stamp === before && sameFile(stamp, before)) this.put(path, { ...point, stamp });
-    return result;
+  /** The hub's own append to a file: its point stays valid when nobody else has changed the file before. */
+  appended({ file, before, after }: Written): void {
+    const point = this.take(file);
+    if (point?.stamp === before) this.put(file, { ...point, stamp: after });
   }
 }
 

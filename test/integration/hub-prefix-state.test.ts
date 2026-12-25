@@ -30,7 +30,19 @@ vi.mock('../../src/hub/hash.js', async (original) => {
   };
   return { ...hash, feedPrefix };
 });
-vi.mock('node:fs', async original => ({ ...await original<typeof import('node:fs')>(), fsyncSync() {} }));
+/** What happens in the append of the hub when its bytes are written. */
+const written = vi.hoisted(() => ({ run() {} }));
+/** The clock of the file system stands still. */
+const oneTick = vi.hoisted(() => ({ on: false }));
+vi.mock('node:fs', async original => {
+  const fs = await original<typeof import('node:fs')>();
+  const statSync = (...args: Parameters<typeof fs.statSync>) => {
+    const st = fs.statSync(...args);
+    if (oneTick.on && typeof st?.ctimeMs === 'bigint') Object.assign(st, { ctimeNs: 0n });
+    return st;
+  };
+  return { ...fs, statSync, fsyncSync: () => written.run() };
+});
 vi.mock('../../src/log.js', () => ({ log() {} }));
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -57,21 +69,25 @@ const sha = (bytes: Buffer | string): string => createHash('sha256').update(byte
 /** The file system's clock is coarse. */
 const wait = (): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12); };
 
-interface Push { offset?: number; reset?: boolean; final?: boolean; swap?: () => void }
+interface Push { offset?: number; reset?: boolean; final?: boolean; swap?: (newFile: string) => void }
 
 /** A mirrored transcript and the states of one daemon. */
-function mirror(states = new PrefixStates()) {
+function mirror() {
+  let states = new PrefixStates();
   const abs = join(sandbox, randomUUID(), 'a.jsonl');
   mkdirSync(join(abs, '..'));
   const size = (): number => { try { return statSync(appendTarget(abs)).size; } catch { return 0; } };
   return {
     abs, size,
+    restart() { states = new PrefixStates(); },
     push(text: string | Buffer, { offset, reset = false, final = true, swap = () => {} }: Push = {}) {
       const body = Buffer.from(text as string);
       const at = offset ?? (reset ? 0 : size());
-      return states.append(abs, at, body, () => appendMirrorBytes(abs, body, { offset: at, reset, final, now: new Date(clock++), beforeSwap: swap }));
+      const r = appendMirrorBytes(abs, body, { offset: at, reset, final, now: new Date(clock++), beforeSwap: swap });
+      if (r.ok && r.written) states.appended(r.written, body);
+      return r;
     },
-    digest: (length = size()) => states.digest(abs, length),
+    digest: (length = size()) => states.digest(appendTarget(abs), length),
     /** The digest is right, and this many whole reads were needed for it. */
     expectReads(count: number) {
       reads.length = 0;
@@ -102,7 +118,7 @@ describe('the digest of a mirror', () => {
     m.expectReads(0);
   });
 
-  it('goes with a rewritten transcript, in parts and when it takes the place of the mirror', () => {
+  it('goes with a rewritten transcript, until that takes the place of the mirror', () => {
     const m = mirror();
     m.push('old\n');
     m.push('new 1\n', { reset: true, final: false });
@@ -112,8 +128,22 @@ describe('the digest of a mirror', () => {
     expect(readFileSync(m.abs, 'utf8')).toBe('old\n');
     m.push('new 3\n');
     expect(readFileSync(m.abs, 'utf8')).toBe('new 1\nnew 2\nnew 3\n');
-    m.expectReads(0);
+    m.expectReads(1);
     m.push('at once\n', { reset: true });
+    m.expectReads(1);
+    m.push('more\n');
+    m.expectReads(0);
+    m.push('once more\n', { reset: true, final: false });
+    m.expectReads(0);
+  });
+
+  it('stays right when an append is refused', () => {
+    const m = mirror();
+    m.push('one\n');
+    m.push('two\n');
+    expect(m.push('more\n', { offset: 9 }).ok).toBe(false);
+    // The satellite did not get the answer and sends the same bytes again.
+    expect(m.push('two\n', { offset: 4 }).ok).toBe(false);
     m.expectReads(0);
   });
 
@@ -169,22 +199,42 @@ describe('the mirror is read again', () => {
   });
 
   it('after an append that failed when the bytes were written', () => {
-    const states = new PrefixStates();
-    const m = mirror(states);
+    const m = mirror();
     m.push('one\n');
-    expect(() => states.append(m.abs, 4, Buffer.from('two\n'), () => { appendFileSync(m.abs, 'two\n'); throw new Error('ENOSPC'); })).toThrow('ENOSPC');
+    vi.spyOn(written, 'run').mockImplementationOnce(() => { throw new Error('EIO'); });
+    expect(() => m.push('two\n')).toThrow('EIO');
+    expect(m.size()).toBe(8);
     m.expectReads(1);
   });
 
-  it('after an append that was refused', () => {
+  it('after an append whose file somebody else changed at the same time', () => {
     const m = mirror();
     m.push('one\n');
-    expect(m.push('two\n', { offset: 9 }).ok).toBe(false);
+    vi.spyOn(written, 'run').mockImplementationOnce(() => appendFileSync(m.abs, 'three\n'));
+    expect(m.push('two\n').ok).toBe(true);
     m.expectReads(1);
-    // The satellite did not get the answer and sends the same bytes again.
-    m.push('two\n');
-    expect(m.push('two\n', { offset: 4 }).ok).toBe(false);
+  });
+
+  it.each(Object.keys(changes))('after %s, before a rewritten transcript takes the place of the mirror', (name) => {
+    const m = mirror();
+    m.push('old\n');
+    m.push('a', { reset: true, final: false });
+    m.push('bc\n', { swap: file => { wait(); changes[name]!(file); } });
     m.expectReads(1);
+    m.push('abc\n', { reset: true, swap: file => { wait(); changes[name]!(file); } });
+    m.expectReads(1);
+  });
+
+  it('after another file of the same size, also when the clock did not go on', () => {
+    const m = mirror();
+    writeFileSync(m.abs, 'abc\n');
+    oneTick.on = true;
+    try {
+      m.expectReads(1);
+      m.expectReads(0);
+      changes['another file of the same size']!(m.abs);
+      m.expectReads(1);
+    } finally { oneTick.on = false; }
   });
 
   it('when it changed during the read', () => {
@@ -193,20 +243,6 @@ describe('the mirror is read again', () => {
     wait();
     afterRead.run = () => writeFileSync(m.abs, 'two\n');
     try { m.digest(); } finally { afterRead.run = () => {}; }
-    m.expectReads(1);
-  });
-
-  it('after an append that is not the one on the disk', () => {
-    const states = new PrefixStates();
-    const m = mirror(states);
-    m.push('one\n');
-    states.append(m.abs, 4, Buffer.from('two\n'), () => { appendFileSync(m.abs, 'two\nand three\n'); return { ok: true }; });
-    m.expectReads(1);
-    states.append(m.abs, 18, Buffer.from('four\n'), () => {
-      writeFileSync(`${m.abs}.other`, 'x'.repeat(23));
-      renameSync(`${m.abs}.other`, m.abs);
-      return { ok: true };
-    });
     m.expectReads(1);
   });
 
@@ -245,9 +281,7 @@ it('random histories: the digest is always the one of the bytes on the disk', ()
   const rnd = random(Number(process.env['RECALL_SEED'] ?? 7));
   const int = (n: number): number => Math.floor(rnd() * n);
   const bytes = (max: number): Buffer => Buffer.from(Array.from({ length: int(max) }, () => int(256)));
-  let states = new PrefixStates();
-  const own = { append: states.append.bind(states), digest: states.digest.bind(states) } as PrefixStates;
-  const files = Array.from({ length: 6 }, () => mirror(own));
+  const files = Array.from({ length: 6 }, () => mirror());
   let checks = 0;
   for (let i = 0; i < Number(process.env['RECALL_STEPS'] ?? 1200); i++) {
     const m = files[int(files.length)]!;
@@ -259,7 +293,8 @@ it('random histories: the digest is always the one of the bytes on the disk', ()
     else if (op < 0.7) m.push(bytes(400), { reset: true, final: rnd() < 0.5 });
     else if (op < 0.75) m.push(bytes(50), { offset: size + 1 + int(9) });
     else if (op < 0.8) { try { m.push(bytes(50), { swap: () => { throw new Error('busy'); } }); } catch { /* the bytes stay */ } }
-    else if (op < 0.85) { try { own.append(m.abs, size, bytes(50), () => { appendFileSync(target, 'half'); throw new Error('EIO'); }); } catch { /* the bytes stay */ } }
+    else if (op < 0.83) appendFileSync(target, 'half'); // an append that failed
+    else if (op < 0.85) { wait(); m.push(bytes(400), { reset: true, swap: file => writeFileSync(file, Buffer.alloc(statSync(file).size, 7)) }); }
     else if (op < 0.98 && size > 0) {
       wait();
       if (op < 0.88) truncateSync(target, int(size));
@@ -267,7 +302,7 @@ it('random histories: the digest is always the one of the bytes on the disk', ()
       else if (op < 0.96) { writeFileSync(`${target}.o`, Buffer.alloc(size, int(256))); renameSync(`${target}.o`, target); }
       else rmSync(target);
     } else if (op < 0.99) clock += DAY / 2;
-    else { states = new PrefixStates(); Object.assign(own, { append: states.append.bind(states), digest: states.digest.bind(states) }); }
+    else m.restart();
   }
   expect(checks).toBeGreaterThan(400);
   // Otherwise the histories say nothing about the states.
@@ -300,6 +335,14 @@ it('the daemon accepts the right prefix without a read of the mirror, and refuse
     wait();
     writeFileSync(abs, sent.replace('line 1', 'line 9'));
     expect((await put(sent.length, line(3), { prefix: sha(sent) })).status).toBe(409);
+    expect(reads).toEqual([abs]);
+
+    // A rewritten transcript that is not complete: its bytes count, not those of the mirror.
+    const other = readFileSync(abs, 'utf8').replaceAll('line', 'LINE');
+    expect((await put(0, other, { reset: true, final: false })).status).toBe(200);
+    expect((await put(other.length, line(3), { prefix: sha(readFileSync(abs)) })).status).toBe(409);
+    expect((await put(other.length, line(3), { prefix: sha(other) })).status).toBe(200);
+    expect(readFileSync(abs, 'utf8')).toBe(other + line(3));
     expect(reads).toEqual([abs]);
   } finally { await h.stop(); }
 });

@@ -391,17 +391,20 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
         let current = -1;
         try { current = statSync(target).size; } catch { current = -1; }
         if (current === offset) {
-          const mine = prefixStates.digest(abs, offset);
+          const mine = prefixStates.digest(target, offset);
           if (mine !== meta.prefix && (mine !== null || target !== abs)) {
             return { ok: false, status: 409, size: current, prefixMismatch: true, reason: 'prefix mismatch' };
           }
         }
       }
-      const write = (): AppendOk | AppendFail => appendMirrorBytes(abs, body.buf, {
+      const r = appendMirrorBytes(abs, body.buf, {
         offset, reset: !!meta.reset, final: !!meta.final, now: nowDate,
         beforeSwap: (newFile) => markReset(getDb(dbPath()), abs, newFile),
       });
-      const r = resumePoints.append(abs, () => prefixStates.append(abs, offset, body.buf, write));
+      if (r.ok && r.written) {
+        resumePoints.appended(r.written);
+        prefixStates.appended(r.written, body.buf);
+      }
       // M2: MERGE, never clobber. Chunk 2 of a session usually carries no
       // `cwd`/`key` at all (push.ts only re-peeks the head of the file), and
       // writing this append's meta verbatim would drop the key chunk 1

@@ -18,6 +18,7 @@ import { realpathSync } from 'node:fs';
 import { transcriptVendors } from '../recall/transcript-layout.js';
 import { remoteRoot, transcriptGlob } from '../paths.js';
 import type { MirrorMeta } from '../recall/mirror-meta.js';
+import { fileStamp, sizeOf, type Written } from '../recall/file-memory.js';
 import { incomingPath } from '../recall/mirror-reset.js';
 import { type HubVendor, validateRelPath } from './protocol.js';
 import { atomicWriteFile } from './runtime.js';
@@ -133,6 +134,8 @@ export interface AppendOk {
   mtimeInt: number;
   /** The bytes are part of a rewritten transcript that is not complete yet. */
   incoming?: true;
+  /** Absent when it is not known, or when the file did not grow by just these bytes. */
+  written?: Written;
 }
 export interface AppendFail {
   ok: false;
@@ -177,17 +180,22 @@ export function appendMirrorBytes(abs: string, body: Buffer, opts: AppendOptions
   if (opts.offset !== current) return { ok: false, status: 409, size: current, reason: 'offset mismatch' };
 
   const fd = openSync(target, 'a');
+  let before: string | null;
+  let after: string | null;
   try {
+    before = fileStamp(fd);
     let written = 0;
     while (written < body.length) {
       written += writeSync(fd, body, written, body.length - written);
     }
     fsyncSync(fd);
+    after = fileStamp(fd);
   } finally {
     closeSync(fd);
   }
   const st = statSync(target);
   const ok: AppendOk = { ok: true, size: st.size, mtimeInt: Math.floor(st.mtimeMs) };
+  if (before && after && sizeOf(after) === sizeOf(before) + body.length) ok.written = { file: target, before, after };
   if (target === abs) return ok;
   if (!opts.final) return { ...ok, incoming: true };
   // The old copy gets a second name, so that the path is never without a file.

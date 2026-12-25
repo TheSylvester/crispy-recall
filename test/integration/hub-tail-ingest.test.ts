@@ -4,7 +4,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import { copyFileSync, mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -22,14 +22,11 @@ import { appendPath, authHeaders, claudeEntry, metaHeader, req } from './helpers
 import { runHistory, type History } from './helpers/hub-history.js';
 
 // The histories append thousands of times, and none of them loses power.
-const unreadable = vi.hoisted(() => ({ path: '' }));
+const fault = vi.hoisted(() => ({ fsync() {}, fstat() {} }));
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof import('node:fs')>();
-  const statSync = (...args: Parameters<typeof fs.statSync>) => {
-    if (args[0] === unreadable.path) throw new Error('EIO');
-    return fs.statSync(...args);
-  };
-  return { ...fs, fsyncSync() {}, statSync };
+  const fstatSync = (...args: Parameters<typeof fs.fstatSync>) => { fault.fstat(); return fs.fstatSync(...args); };
+  return { ...fs, fsyncSync: () => fault.fsync(), fstatSync };
 });
 // One warning for each broken line of the histories.
 vi.mock('../../src/log.js', () => ({ log() {} }));
@@ -107,10 +104,11 @@ function transcript(vendor: 'claude' | 'codex', sid = randomUUID(), folder = '-w
   const push = async (text: string, meta: AppendMeta = {}, beforeRead?: () => void): Promise<string> => {
     const body = Buffer.from(text);
     if (meta.reset) size = 0;
-    const r = points.append(mirror, () => appendMirrorBytes(mirror, body, {
+    const r = appendMirrorBytes(mirror, body, {
       offset: size, reset: !!meta.reset, final: true, now: new Date(clock.now), beforeSwap: file => markReset(db(), mirror, file),
-    }));
+    });
     if (!r.ok) throw new Error(r.reason);
+    if (r.written) points.appended(r.written);
     size = r.size;
     beforeRead?.();
     writeSidecar(mirror, metaToSidecar('sat', meta, new Date(clock.now).toISOString()));
@@ -127,8 +125,10 @@ function transcript(vendor: 'claude' | 'codex', sid = randomUUID(), folder = '-w
   };
   /** Somebody cuts the mirror. */
   const cut = (bytes: number): void => { truncateSync(mirror, bytes); size = bytes; };
+  /** The satellite learns the size of the mirror. */
+  const goOnAtEnd = (): void => { size = statSync(mirror).size; };
   const rows = () => db().all('SELECT message_id AS id, message_seq AS seq, message_text AS text FROM messages WHERE session_id = ? ORDER BY message_seq', [sid]) as Array<{ id: string; seq: number; text: string }>;
-  return { sid, mirror, points, push, cut, read: () => read, rows, texts: () => rows().map(r => r.text), say: (i: number, text: string, opts = {}) => claudeEntry(sid, i, text, { cwd: '/w', ...opts }) };
+  return { sid, mirror, points, push, cut, goOnAtEnd, read: () => read, rows, texts: () => rows().map(r => r.text), say: (i: number, text: string, opts = {}) => claudeEntry(sid, i, text, { cwd: '/w', ...opts }) };
 }
 
 const at = (i: number): string => new Date(1.7e12 + i * 1000).toISOString();
@@ -229,7 +229,7 @@ describe('the whole mirror is read', () => {
   it('after a reset', async () => {
     const t = transcript('claude');
     await t.push(t.say(0, 'a') + t.say(1, 'b'));
-    expect(await t.push(t.say(0, 'A') + t.say(1, 'B') + t.say(2, 'C'), { reset: true })).toBe('no-point');
+    expect(await t.push(t.say(0, 'A') + t.say(1, 'B') + t.say(2, 'C'), { reset: true })).toBe('reset');
     expect(t.texts()).toEqual(['A', 'B', 'C']);
     expect(await t.push(t.say(3, 'D'))).toBe('tail');
 
@@ -272,27 +272,26 @@ describe('the whole mirror is read', () => {
   it('after an append that failed when the bytes were written', async () => {
     const t = transcript('claude');
     await t.push(t.say(0, 'a'));
-    expect(() => t.points.append(t.mirror, () => {
-      writeFileSync(t.mirror, t.say(1, 'b'), { flag: 'a' });
-      throw new Error('EIO');
-    })).toThrow('EIO');
-    expect(t.points.take(t.mirror)).toBeUndefined();
+    vi.spyOn(fault, 'fsync').mockImplementationOnce(() => { throw new Error('EIO'); });
+    await expect(t.push(t.say(1, 'b'))).rejects.toThrow('EIO');
+    t.goOnAtEnd();
+    expect(await t.push(t.say(2, 'c'))).toBe('no-point');
+    expect(t.texts()).toEqual(['a', 'b', 'c']);
   });
 
   it('after an append whose file state cannot be read, and the append still counts', async () => {
     const t = transcript('claude');
     await t.push(t.say(0, 'a'));
-    try {
-      expect(t.points.append(t.mirror, () => { unreadable.path = t.mirror; return 'done'; })).toBe('done');
-    } finally { unreadable.path = ''; }
-    expect(t.points.take(t.mirror)).toBeUndefined();
+    vi.spyOn(fault, 'fstat').mockImplementationOnce(() => { throw new Error('EIO'); });
+    expect(await t.push(t.say(1, 'b'))).toBe('changed');
+    expect(t.texts()).toEqual(['a', 'b']);
   });
 
   it('after a read whose point cannot be made, and the read still counts', async () => {
     const t = transcript('claude');
     await t.push(t.say(0, 'a'));
-    const fault = () => { vi.spyOn(t.points, 'put').mockImplementationOnce(() => { throw new Error('no point'); }); };
-    expect(await t.push(t.say(1, 'b'), {}, fault)).toBe('tail');
+    const noPoint = () => { vi.spyOn(t.points, 'put').mockImplementationOnce(() => { throw new Error('no point'); }); };
+    expect(await t.push(t.say(1, 'b'), {}, noPoint)).toBe('tail');
     expect(t.texts()).toEqual(['a', 'b']);
     expect(await t.push(t.say(2, 'c'))).toBe('no-point');
   });

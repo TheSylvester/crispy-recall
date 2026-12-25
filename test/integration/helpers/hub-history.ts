@@ -12,6 +12,7 @@ import { basename } from 'node:path';
 import { getDb } from '../../../src/db.js';
 import { dbPath } from '../../../src/paths.js';
 import { mergeMirrorMeta, readMirrorMeta } from '../../../src/recall/mirror-meta.js';
+import { fileStamp } from '../../../src/recall/file-memory.js';
 import { fileIdentity, markReset, pendingResets } from '../../../src/recall/mirror-reset.js';
 import { ingestSessionMessages, type IngestOptions } from '../../../src/recall/message-ingest.js';
 import { runPurgeMeta } from '../../../src/recall/purge-meta.js';
@@ -206,16 +207,15 @@ export async function runHistory({ seed, steps, newPoints, clock }: HistoryOptio
         ...(s.agent ? { hook: { isSubagent: true, payloadSessionId: PARENT, agentId: 'a' } } : {}),
       };
       clock.now += 1000;
-      const append = () => {
-        const result = appendMirrorBytes(s.mirror, body, {
-          offset, reset: s.rewritten && offset === 0, final, now: new Date(clock.now),
-          beforeSwap: file => markReset(db, s.mirror, file),
-        });
-        utimesSync(appendTarget(s.mirror), clock.now / 1000, clock.now / 1000);
-        return result;
-      };
-      const r = points ? points.append(s.mirror, append) : append();
+      const r = appendMirrorBytes(s.mirror, body, {
+        offset, reset: s.rewritten && offset === 0, final, now: new Date(clock.now),
+        beforeSwap: file => markReset(db, s.mirror, file),
+      });
       if (!r.ok) throw new Error(`append: ${JSON.stringify(r)}`);
+      // The time of the history, as if the append had left it.
+      utimesSync(appendTarget(s.mirror), clock.now / 1000, clock.now / 1000);
+      const after = r.written && fileStamp(r.written.file);
+      if (after) points?.appended({ ...r.written!, after });
       writeSidecar(s.mirror, mergeMirrorMeta(readMirrorMeta(s.mirror), metaToSidecar(HOST, meta, new Date(clock.now).toISOString())));
       if (!r.incoming && (final || body.at(-1) === 0x0a)) {
         jobs.push({ host: HOST, vendor: s.vendor, rel: s.rel, abs: s.mirror, mtimeInt: clock.now, size: r.size, meta });
