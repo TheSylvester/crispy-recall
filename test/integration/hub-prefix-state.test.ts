@@ -31,7 +31,7 @@ vi.mock('../../src/hub/hash.js', async (original) => {
   return { ...hash, feedPrefix };
 });
 /** Faults and accidents of the disk. `fsync` runs when the hub has written its bytes. */
-const disk = vi.hoisted(() => ({ fsync() {}, stat(_file: unknown) {}, fstat() {}, clockStands: false, device: 0n }));
+const disk = vi.hoisted(() => ({ fsync() {}, read(_file: unknown) {}, stat(_file: unknown) {}, fstat() {}, clockStands: false, device: 0n }));
 vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>();
   const told = <T>(st: T): T => {
@@ -42,6 +42,7 @@ vi.mock('node:fs', async original => {
     ...fs,
     statSync: (...args: Parameters<typeof fs.statSync>) => { disk.stat(args[0]); return told(fs.statSync(...args)); },
     fstatSync: (...args: Parameters<typeof fs.fstatSync>) => { disk.fstat(); return told(fs.fstatSync(...args)); },
+    openSync: (...args: Parameters<typeof fs.openSync>) => { if (args[1] === 'r') disk.read(args[0]); return fs.openSync(...args); },
     fsyncSync: () => disk.fsync(),
   };
 });
@@ -114,6 +115,9 @@ describe('the digest of a mirror', () => {
     m.push('');
     m.push('three\n');
     m.expectReads(0);
+    m.expectReads(0);
+    rmSync(m.abs);
+    m.push('sent again\n');
     m.expectReads(0);
   });
 
@@ -384,6 +388,19 @@ describe('the daemon', () => {
     expect(readFileSync(appendTarget(abs), 'utf8')).toBe(two);
     expect(await put(one.length, line(3), { prefix: sha(one) })).toBe('409!');
     expect(await put(one.length, line(3), { prefix: sha(two) })).toBe('200');
+  });
+
+  it('goes on behind a mirror that it cannot read, but not behind an unfinished rewritten transcript', async () => {
+    const { abs, line, put } = satellite();
+    mkdirSync(join(abs, '..'), { recursive: true });
+    writeFileSync(abs, 'old\n');
+    const fault = vi.spyOn(disk, 'read').mockImplementation(file => { if (String(file).startsWith(abs)) throw new Error('EIO'); });
+    try {
+      expect(await put(4, line(1), { prefix: sha('old\n') })).toBe('200');
+      await put(0, line(0), { reset: true, final: false });
+      expect(await put(line(0).length, line(1), { prefix: sha(line(0)) })).toBe('409!');
+    } finally { fault.mockRestore(); }
+    expect(await put(line(0).length, line(1), { prefix: sha(line(0)) })).toBe('200');
   });
 
   it('writes nothing when it cannot learn which file takes the bytes, or its size', async () => {
