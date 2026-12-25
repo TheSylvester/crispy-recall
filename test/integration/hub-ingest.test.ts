@@ -440,6 +440,15 @@ describe.skipIf(win32)('in-process daemon: collision through the wire increments
   }, 20_000);
 });
 
+describe.skipIf(win32)('the sweep starts the embedder', () => {
+  it('for messages that no push or Stop hook came for', async () => {
+    const started: unknown[][] = [];
+    const h = await startHubServer({ bind: '127.0.0.1', port: 0, sweepMs: null, startupSweep: true, spawnEmbed: (...args) => { started.push(args); } });
+    try { await h.queue.idle(5_000); } finally { await h.stop(); }
+    expect(started).toEqual([[]]);
+  }, 20_000);
+});
+
 describe.skipIf(win32)('M2: sidecar merge + later-key adoption through the wire', () => {
   it('chunk 1 (cwd only) leaves NULL keys; chunk 2 (cwd+key) adopts them for EVERY row; chunk 3 (empty meta) does not erase the sidecar', async () => {
     const sid = randomUUID();

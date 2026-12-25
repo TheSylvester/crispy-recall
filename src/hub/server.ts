@@ -113,7 +113,7 @@ export interface HubServerOptions {
   /** Test seam: replaces the §2.4 job body. */
   runIngest?: (job: PushIngestJob, deps: PushIngestDeps) => Promise<PushIngestOutcome>;
   /** Test seam: replaces the detached embed-pending spawn. */
-  spawnEmbed?: (canonicalId: string) => void;
+  spawnEmbed?: (canonicalId?: string) => void;
   /** Install SIGINT/SIGTERM/SIGUSR1 handlers (the CLI does; tests do not). */
   installSignalHandlers?: boolean;
   /** `process.exit(0)` after a signal-driven shutdown (the CLI does). */
@@ -208,13 +208,13 @@ function parseJson(buf: Buffer): unknown | Error {
   try { return JSON.parse(buf.toString('utf8')); } catch { return new Error('body is not JSON'); }
 }
 
-function defaultSpawnEmbed(canonicalId: string): void {
+function defaultSpawnEmbed(canonicalId?: string): void {
   const child = join(binDir(), 'embed-pending.js');
   if (!existsSync(child)) return;
   // No pre-spawn close: the daemon holds a LIVE connection for its whole
   // lifetime, and that connection's shared DMS lock denies the child the
   // exclusive lock a wal-index reset needs (db.ts closeDbBeforeChildSpawn).
-  spawn(process.execPath, [child, canonicalId], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  spawn(process.execPath, canonicalId ? [child, canonicalId] : [child], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
 }
 
 export async function startHubServer(opts: HubServerOptions): Promise<HubHandle> {
@@ -502,6 +502,10 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
           hubLog(`sweep-failed reason=${reason} err=${(e as Error).message}`);
           resolve({ scanned: 0, unchanged: 0, ingested: 0, refused: 0, failed: 1 });
         }
+        // For what this sweep ingested, and for messages nobody came for: a
+        // Stop hook that died before it started its child, or the last turn of
+        // the day behind a taken lock. The sweep is the only timer there is.
+        try { spawnEmbed(); } catch { /* best-effort */ }
       });
     });
   }

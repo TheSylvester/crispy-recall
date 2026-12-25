@@ -13,7 +13,7 @@ import { _resetDb, getDb, type RecallDb } from '../../src/db.js';
 import {
   deleteSessionMessages, getEmbeddingGapStats, insertMessages, insertMessageVectors, type MessageRecord,
 } from '../../src/recall/message-store.js';
-import { getUnembeddedMessages } from '../../src/recall/embed-queue.js';
+import { getUnembeddedMessages, loadEmbedInputs, type UnembeddedMessage } from '../../src/recall/embed-queue.js';
 import { MAX_MESSAGE_ATTEMPTS, recordEmbedFailure, resetEmbedRetries } from '../../src/recall/embed-failures.js';
 import { EMBED_VERSION, buildEmbedText } from '../../src/recall/embed-config.js';
 import { markRun } from '../../src/recall/periodic.js';
@@ -159,16 +159,22 @@ describe('the queue finds what the full search finds', () => {
     expect(queuedIds()).toEqual(['s-0', 's-1']);
   });
 
-  it('gives the messages it found when another writer blocks the clean-up', () => {
+  it('finds what waits behind rows that a blocked clean-up cannot remove', () => {
     withoutFullCheck();
-    insertMessages([message('gone', 0, LONG), message('s', 0, LONG)]);
-    insertMessages([], asAgent('gone')); // its queue row stays until the next read
+    insertMessages([message('s', 0, LONG)]);
+    insertMessages(Array.from({ length: 5 }, (_, i) => message('gone', 10 + i, LONG)));
+    insertMessages([], asAgent('gone')); // newer than s-0, and still queued
     const other = new Database(dbPath());
     try {
       other.exec('BEGIN IMMEDIATE');
       db().exec('PRAGMA busy_timeout = 20');
-      expect(queuedIds()).toEqual(['s-0']);
+      expect(getUnembeddedMessages(1).map(m => m.message_id)).toEqual(['s-0']);
     } finally { other.close(); }
+  });
+
+  it('and reports a database error instead of an empty queue', () => {
+    db().exec('ALTER TABLE embed_queue RENAME TO embed_queue_away');
+    expect(() => getUnembeddedMessages(1)).toThrow(/embed_queue/);
   });
 
   it('without a scan of messages or vectors', () => {
@@ -185,6 +191,46 @@ describe('the queue finds what the full search finds', () => {
     expect(plans).toContain('SCAN q USING COVERING INDEX idx_embed_queue_created_at');
     expect(plans.filter(p => /^SCAN (m|mv|p|messages|message_vectors)\b/.test(p))).toEqual([]);
     expect(plans.join('\n')).not.toMatch(/USE TEMP B-TREE FOR ORDER BY\n.*SCAN q/);
+  });
+});
+
+describe('a message that changes while the embedder works on it', () => {
+  const embedded = (m: UnembeddedMessage) => ({ ...vector(m.message_id), input: m.embed_text });
+  const hasVector = (id: string) => db().get('SELECT 1 FROM message_vectors WHERE message_id = ?', [id]) !== undefined;
+
+  it('keeps its place in the queue when its text was replaced', () => {
+    withoutFullCheck();
+    insertMessages([message('s', 0, LONG)]);
+    const [old] = getUnembeddedMessages(1);
+    insertMessages([message('s', 0, `${LONG} Rewritten.`)], { replaceSessionId: 's' });
+
+    insertMessageVectors([embedded(old!)]);
+    expect(hasVector('s-0')).toBe(false);
+    const [now] = getUnembeddedMessages(1);
+    expect(now!.embed_text).toBe(`${LONG} Rewritten.`);
+    insertMessageVectors([embedded(now!)]);
+    expect(hasVector('s-0')).toBe(true);
+    expect(queuedIds()).toEqual([]);
+  });
+
+  it('and when a late turn became its context', () => {
+    withoutFullCheck();
+    insertMessages([message('s', 2, LONG), message('s', 5, 'ok')]);
+    const old = getUnembeddedMessages(2);
+    insertMessages([message('s', 2, LONG), message('s', 3, `${LONG} Late.`), message('s', 5, 'ok')]);
+
+    insertMessageVectors(old.map(embedded));
+    expect(hasVector('s-2')).toBe(true); // nothing changed before this one
+    expect(queued()).toEqual([
+      { id: 's-3', text: `${LONG}\n${LONG} Late.` },
+      { id: 's-5', text: `${LONG} Late.\nok` },
+    ]);
+  });
+
+  it('is not handed to the embedder once its session is an agent', () => {
+    insertMessages([message('s', 0, LONG)]);
+    insertMessages([], asAgent('s'));
+    expect(loadEmbedInputs(['s-0'])).toEqual([]);
   });
 });
 
@@ -220,6 +266,13 @@ describe('the full check', () => {
 
     vi.useFakeTimers({ now: Date.now() + DAY_MS, toFake: ['Date'] });
     expect(queuedIds()).toEqual(['s-0', 's-1']);
+  });
+
+  it('runs for a new embed version, whatever the last version did', () => {
+    insertMessages([message('s', 0, LONG)]);
+    markRun(db(), `embed_queue_check_v${EMBED_VERSION - 1}`);
+    db().run('DELETE FROM embed_queue');
+    expect(queuedIds()).toEqual(['s-0']);
   });
 
   it('runs again when the clock was set back', () => {

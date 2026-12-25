@@ -24,7 +24,7 @@ import { sanitizeFts5Query } from './query-sanitizer.js';
 import { dotProductQ8 } from './quantize.js';
 import { TopN } from './top-n.js';
 import { EMBED_VERSION } from './embed-config.js';
-import { NEEDS_VECTOR_SQL, dequeueEmbedded, requeueSession } from './embed-queue.js';
+import { NEEDS_VECTOR_SQL, dequeueEmbedded, loadEmbedInputs, requeueSession } from './embed-queue.js';
 
 // ============================================================================
 // Types
@@ -740,6 +740,9 @@ export interface MessageVectorRecord {
   embeddingQ8: Int8Array;
   norm: number;
   quantScale: number;
+  /** What was embedded (`UnembeddedMessage.embed_text`). The vector is written
+   *  only if the message still has this input. */
+  input?: string;
 }
 
 /**
@@ -752,6 +755,10 @@ export interface MessageVectorRecord {
  * is still 'hot', spend minutes embedding it, and land the vector AFTER a
  * migration reclassified the row to 'agent' and purged its vectors. This
  * guard is always-on and does not depend on cross-process migration timing.
+ *
+ * INPUT-GUARDED too, for the same window: a forced re-ingest can replace the
+ * text, or a late turn the context, while the embedder works on the old one.
+ * That vector is refused and the message stays queued with its new input.
  */
 export function insertMessageVectors(records: MessageVectorRecord[]): void {
   if (records.length === 0) return;
@@ -773,7 +780,9 @@ export function insertMessageVectors(records: MessageVectorRecord[]): void {
        FROM messages m
        WHERE m.message_id = ? AND m.retrieval_class = 'hot'`,
     );
-    for (const r of records) {
+    const inputs = new Map(loadEmbedInputs(records.map(r => r.messageId)).map(m => [m.message_id, m.embed_text]));
+    const valid = records.filter(r => r.input === undefined || r.input === inputs.get(r.messageId));
+    for (const r of valid) {
       stmt.run([
         Buffer.from(r.embeddingQ8.buffer, r.embeddingQ8.byteOffset, r.embeddingQ8.byteLength),
         r.norm,
@@ -782,7 +791,7 @@ export function insertMessageVectors(records: MessageVectorRecord[]): void {
         r.messageId,
       ]);
     }
-    dequeueEmbedded(d, records.map(r => r.messageId));
+    dequeueEmbedded(d, valid.map(r => r.messageId));
     d.exec('COMMIT');
   } catch (e) {
     d.exec('ROLLBACK');

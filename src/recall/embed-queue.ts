@@ -22,7 +22,7 @@
 import { getDb, type RecallDb } from '../db.js';
 import { log } from '../log.js';
 import { dbPath } from '../paths.js';
-import { EMBED_VERSION, buildEmbedText } from './embed-config.js';
+import { EMBED_VERSION, ENRICH_MAX_CHARS, buildEmbedText } from './embed-config.js';
 import { exhaustedEmbedMessageIds } from './embed-failures.js';
 import { isDue, markRun } from './periodic.js';
 
@@ -78,7 +78,7 @@ export function requeueSession(d: RecallDb, sessionId: string): void {
   );
 }
 
-/** Remove messages whose current vector was just written. */
+/** Remove messages whose current vector was just written, in the same transaction. */
 export function dequeueEmbedded(d: RecallDb, messageIds: string[]): void {
   d.run('DELETE FROM embed_queue WHERE message_id IN (SELECT value FROM json_each(?))', [JSON.stringify(messageIds)]);
 }
@@ -102,57 +102,58 @@ export interface UnembeddedMessage {
  *
  * An empty queue is the moment for the full check, when one is due: waiting
  * messages never stand behind it, and "nothing waits" is never said on a queue
- * that was not checked.
+ * that was not checked. Throws when the database fails — an error must not look
+ * like an empty queue.
  */
 export function getUnembeddedMessages(limit: number): UnembeddedMessage[] {
-  try {
-    const waiting = readQueue(limit);
-    if (waiting.length > 0 || !isDue(db(), FULL_CHECK_JOB, FULL_CHECK_EVERY_MS)) return waiting;
-    runFullCheck();
-    return readQueue(limit);
-  } catch {
-    return [];
-  }
+  const waiting = readQueue(limit);
+  if (waiting.length > 0 || !isDue(db(), FULL_CHECK_JOB, FULL_CHECK_EVERY_MS)) return waiting;
+  runFullCheck();
+  return readQueue(limit);
 }
 
 function readQueue(limit: number): UnembeddedMessage[] {
-  const exhausted = JSON.stringify(exhaustedEmbedMessageIds());
-  for (;;) {
+  const exhausted = exhaustedEmbedMessageIds();
+  const unneeded: string[] = [];
+  let page: Array<{ message_id: string; needs_vector: number | null }>;
+  let waiting: UnembeddedMessage[];
+  do {
     // LEFT JOIN: a queue row whose message is gone must be seen to be dropped.
-    const rows = db().all(
+    page = db().all(
       `SELECT q.message_id, ${NEEDS_VECTOR_SQL} AS needs_vector
        FROM embed_queue q LEFT JOIN messages m ON m.message_id = q.message_id
        WHERE q.message_id NOT IN (SELECT value FROM json_each(?))
        ORDER BY q.created_at DESC
        LIMIT ?`,
-      [exhausted, limit],
-    ) as Array<{ message_id: string; needs_vector: number | null }>;
-    if (rows.length === 0) return [];
+      [JSON.stringify([...exhausted, ...unneeded]), limit],
+    ) as typeof page;
+    unneeded.push(...page.filter(r => !r.needs_vector).map(r => r.message_id));
+    waiting = loadEmbedInputs(page.filter(r => r.needs_vector).map(r => r.message_id));
+  } while (waiting.length === 0 && page.length > 0);
 
-    const waiting = loadMessages(rows.filter(r => r.needs_vector).map(r => r.message_id));
-    const unneeded = rows.filter(r => !r.needs_vector).map(r => r.message_id);
-    try {
-      if (unneeded.length > 0) dropUnneeded(unneeded);
-    } catch (err) {
-      // A busy database must not cost the messages that were found. With none
-      // found, the next read would only give the same rows again.
-      if (waiting.length === 0) throw err;
-    }
-    if (waiting.length > 0) return waiting;
+  if (unneeded.length > 0) {
+    // Only housekeeping: a busy database must not cost the messages found
+    // above, and what stays is passed over again by the next read.
+    try { dropUnneeded(unneeded); } catch { /* next time */ }
   }
+  return waiting;
 }
 
-function loadMessages(messageIds: string[]): UnembeddedMessage[] {
+/**
+ * The embed input of each hot message among `messageIds`, as it is NOW. The
+ * preceding turn matters only to a message that buildEmbedText would enrich.
+ */
+export function loadEmbedInputs(messageIds: string[]): UnembeddedMessage[] {
   if (messageIds.length === 0) return [];
-  // The prev_text subquery fetches the immediately-preceding turn so
-  // buildEmbedText can prepend bounded context to short messages.
   const rows = db().all(
     `SELECT m.message_id, m.session_id, m.message_text,
-       (SELECT p.message_text FROM messages p
-         WHERE p.session_id = m.session_id AND p.message_seq < m.message_seq AND p.retrieval_class = 'hot'
-         ORDER BY p.message_seq DESC LIMIT 1) AS prev_text
+       CASE WHEN LENGTH(m.message_text) < ${ENRICH_MAX_CHARS} THEN
+         (SELECT p.message_text FROM messages p
+           WHERE p.session_id = m.session_id AND p.message_seq < m.message_seq AND p.retrieval_class = 'hot'
+           ORDER BY p.message_seq DESC LIMIT 1)
+       END AS prev_text
      FROM messages m
-     WHERE m.message_id IN (SELECT value FROM json_each(?))
+     WHERE m.message_id IN (SELECT value FROM json_each(?)) AND m.retrieval_class = 'hot'
      ORDER BY m.created_at DESC`,
     [JSON.stringify(messageIds)],
   ) as Array<{ message_id: string; session_id: string; message_text: string; prev_text: string | null }>;
@@ -177,8 +178,8 @@ function dropUnneeded(messageIds: string[]): void {
 
 /**
  * Search all messages for ones that need a vector and queue those that are
- * missing. Reads without a lock and writes only what it found, so Stop hooks
- * never wait for it.
+ * missing. The long part only reads and blocks nobody; a chunk takes the write
+ * lock just for the rows it found.
  */
 function runFullCheck(): void {
   const d = db();

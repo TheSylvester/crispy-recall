@@ -8,6 +8,8 @@ import { _setTestRoot, dbPath } from '../../src/paths.js';
 import { _resetDb, getDb } from '../../src/db.js';
 
 let home: string, restore: () => void;
+const DIST = join(__dirname, '../../dist');
+const EMBED_PENDING = join(DIST, 'embed-pending.js');
 const MEMORY_FIXTURE = join(__dirname, '../helpers/embedding-fixture-memory.cjs');
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'recall-embed-progress-')); restore = _setTestRoot(home); _resetDb();
@@ -15,14 +17,16 @@ beforeEach(() => {
   const fd = openSync(join(home, 'models/nomic-embed-text-v1.5.Q8_0.gguf'), 'w'); ftruncateSync(fd, 101_000_000); closeSync(fd);
 });
 afterEach(() => { _resetDb(); restore(); rmSync(home, { recursive: true, force: true }); });
-function run(fail: boolean, sessionId?: string, opts: { preload?: string[]; args?: string[] } = {}) {
+/** Code for the fake embedder that runs in its first call only. */
+const once = (code?: string) => code ? `if(!fs.existsSync(${JSON.stringify(join(home, 'once'))})){fs.writeFileSync(${JSON.stringify(join(home, 'once'))},'');${code}}` : '';
+function run(fail: boolean, sessionId?: string, opts: { bundle?: string[]; preload?: string; duringEmbed?: string } = {}) {
   for (const name of ['llama-embedding', 'llama-server']) {
     const path = join(home, 'bin', name);
-    writeFileSync(path, `#!${process.execPath}\nconst fs=require('node:fs');\n${fail ? 'process.exit(1);' : ''}\nconst a=process.argv;let p=a[a.indexOf('-p')+1];if(a.includes('-f'))p=fs.readFileSync(a[a.indexOf('-f')+1],'utf8');\nprocess.stdout.write(JSON.stringify(p.split('<#sep#>').map(()=>Array.from({length:768},(_,i)=>i===0?1:0))));\n`);
+    writeFileSync(path, `#!${process.execPath}\nconst fs=require('node:fs');\n${fail ? 'process.exit(1);' : ''}\n${once(opts.duringEmbed)}\nconst a=process.argv;let p=a[a.indexOf('-p')+1];if(a.includes('-f'))p=fs.readFileSync(a[a.indexOf('-f')+1],'utf8');\nprocess.stdout.write(JSON.stringify(p.split('<#sep#>').map(()=>Array.from({length:768},(_,i)=>i===0?1:0))));\n`);
     chmodSync(path, 0o755);
   }
   _resetDb();
-  return spawnSync(process.execPath, [...[MEMORY_FIXTURE, ...(opts.preload ?? [])].flatMap(f => ['--require', f]), join(__dirname, '../../dist/embed-pending.js'), ...(sessionId ? [sessionId] : []), ...(opts.args ?? [])], {
+  return spawnSync(process.execPath, [...[MEMORY_FIXTURE, ...(opts.preload ? [opts.preload] : [])].flatMap(f => ['--require', f]), ...(opts.bundle ?? [EMBED_PENDING]), ...(sessionId ? [sessionId] : [])], {
     env: { ...process.env, RECALL_HOME: home, RECALL_REMOTE_ROOT: join(home, 'remote'), CLAUDE_CONFIG_DIR: join(home, 'claude'), CODEX_HOME: join(home, 'codex') }, encoding: 'utf8', timeout: 10_000,
   });
 }
@@ -56,22 +60,27 @@ describe.skipIf(process.platform === 'win32')('embed-pending progress', () => {
     expect(getDb(dbPath()).get("SELECT message_id FROM message_vectors WHERE message_id='seed'")).toBeTruthy();
     expect(existsSync(join(home, 'run/embed.lock'))).toBe(false);
   });
-  it('takes a message whose own child left because the lock was still held', () => {
+  // As the lock goes, another process has just ingested a message and its child
+  // has seen the lock. Nothing else will come for that message.
+  it.each([
+    ['embed-pending', [EMBED_PENDING]],
+    ['backfill', [join(DIST, 'recall.js'), 'backfill', '--auto-embed']],
+  ])('%s takes a message whose own child left because the lock was still held', (_name, bundle) => {
     seed('the first message '.repeat(5));
-    // As the lock goes, another process has just ingested a message and its
-    // child has seen the lock. Nothing else will come for that message.
     const late = join(home, 'late.cjs');
     const insert = `const D=require(${JSON.stringify(require.resolve('better-sqlite3'))});new D(${JSON.stringify(dbPath())}).prepare("INSERT INTO messages (message_id, session_id, message_seq, message_text, created_at) VALUES ('late','late-session',0,?,2)").run('the late message '.repeat(5))`;
     writeFileSync(late, `const fs=require('node:fs');const unlink=fs.unlinkSync;let first=true;
       fs.unlinkSync=p=>{ if(first&&String(p).endsWith('embed.lock')){first=false;require('node:child_process').execFileSync(process.execPath,['-e',${JSON.stringify(insert)}]);} return unlink(p); };`);
-    const result = run(false, undefined, { preload: [late] });
+    const result = run(false, undefined, { bundle, preload: late });
     expect(result.error).toBeUndefined(); expect(result.status, result.stderr).toBe(0);
     expect(vectorIds()).toEqual(['late', 'seed']);
     expect(existsSync(join(home, 'run/embed.lock'))).toBe(false);
   });
-  it('scans the transcripts at most every five minutes, or when asked', () => {
-    const missed = (id: string) => writeFileSync(join(home, `claude/projects/test/${id}.jsonl`),
-      JSON.stringify({ type: 'user', uuid: id, message: { role: 'user', content: 'a turn that no hook saw '.repeat(4) } }) + '\n');
+
+  const missed = (id: string) => writeFileSync(join(home, `claude/projects/test/${id}.jsonl`), missedTurn(id));
+  const missedTurn = (id: string) => JSON.stringify({ type: 'user', uuid: id, message: { role: 'user', content: 'a turn that no hook saw '.repeat(4) } }) + '\n';
+
+  it('scans the transcripts at most every five minutes', () => {
     missed('one');
     expect(run(false).status).toBe(0);
     expect(vectorIds()).toEqual(['one']);
@@ -81,8 +90,22 @@ describe.skipIf(process.platform === 'win32')('embed-pending progress', () => {
     getDb(dbPath()).run("UPDATE schema_meta SET value = value - 300000 WHERE key = 'last_run:t2_scan'");
     expect(run(false).status).toBe(0);
     expect(vectorIds()).toEqual(['one', 'two']);
-    missed('three');
-    expect(run(false, 'some-session', { args: ['--scan'] }).status).toBe(0);
-    expect(vectorIds()).toEqual(['one', 'three', 'two']);
+  });
+
+  it('scans at once for a hook that failed while another process held the lock', () => {
+    expect(run(false).status).toBe(0); // the periodic scan is done
+    seed('the holder works on this message '.repeat(3));
+    // During the embedding: a turn is written, its Stop hook fails, and the
+    // hook's child finds the lock taken.
+    const exec = (args: string[], input: string) => `require('node:child_process').execFileSync(process.execPath,${JSON.stringify(args)},{input:${JSON.stringify(input)}});`;
+    const result = run(false, undefined, {
+      duringEmbed: `fs.writeFileSync(${JSON.stringify(join(home, 'claude/projects/test/turn.jsonl'))},${JSON.stringify(missedTurn('turn'))});`
+        + exec([join(DIST, 'stop-hook.js')], JSON.stringify({ session_id: 'turn', transcript_path: join(home, 'claude/unreadable.jsonl') }))
+        + exec([EMBED_PENDING], ''),
+    });
+    expect(result.error).toBeUndefined(); expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(home, 'once'))).toBe(true);
+    expect(vectorIds()).toEqual(['seed', 'turn']);
+    expect(existsSync(join(home, 'run/scan-request'))).toBe(false);
   });
 });

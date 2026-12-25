@@ -18,6 +18,7 @@ import { getDb } from "../db.js";
 import { binDir, dbPath, logsDir } from "../paths.js";
 import { geminiConversationId, type TranscriptVendor } from "../recall/transcript-layout.js";
 import { rootedTranscript, codexRoot, geminiRoot } from "../recall/transcript-roots.js";
+import { requestScan } from "../recall/scan-request.js";
 import { appendFileSync, mkdirSync, writeSync } from "fs";
 import { spawn } from "child_process";
 import { join } from "path";
@@ -241,10 +242,10 @@ async function runStopHook(): Promise<void> {
     // shared DMS lock denies the child the exclusive lock a wal-index reset
     // needs (db.ts closeDbBeforeChildSpawn). Closing would add a WAL
     // checkpoint and a re-open to every turn end.
+    if (ingestFailed) requestScan(); // this turn is not in the index yet
     spawn(
       process.execPath,
-      // This turn is not in the index yet: the child must look for it now.
-      [join(binDir(), "embed-pending.js"), canonicalId, ...(ingestFailed ? ["--scan"] : [])],
+      [join(binDir(), "embed-pending.js"), canonicalId],
       {
         detached: true,
         stdio: "ignore",

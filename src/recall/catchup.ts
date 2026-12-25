@@ -24,7 +24,7 @@ import { resetEmbedRetries } from './embed-failures.js';
  * @module recall/catchup
  */
 
-import { existsSync, utimesSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { availableMemory } from './available-memory.js';
 import { confirm, isCancel } from '@clack/prompts';
 import { listAllSessions } from '../session-manager-shim.js';
@@ -36,8 +36,8 @@ import {
 } from './message-store.js';
 import { getUnembeddedMessages } from './embed-queue.js';
 import { ingestSessionMessages, embedMessageBatch } from './message-ingest.js';
-import { ensureModel, ensureBinary, disposeEmbedder } from './embedder.js';
-import { tryAcquireEmbedLock, releaseEmbedLock, embedLockPath } from './embed-lock.js';
+import { ensureModel, ensureBinary } from './embedder.js';
+import { withEmbedLock } from './embed-tenure.js';
 import { log } from '../log.js';
 
 // ============================================================================
@@ -113,18 +113,6 @@ export function setCancelFlag(): void { cancelRequested = true; }
 export function clearCancelFlag(): void { cancelRequested = false; }
 
 // ============================================================================
-// Lock heartbeat
-// ============================================================================
-
-function startLockHeartbeat(lockPath: string): NodeJS.Timeout {
-  const t = setInterval(() => {
-    try { utimesSync(lockPath, new Date(), new Date()); } catch { /* ignore */ }
-  }, 5 * 60 * 1000);
-  t.unref();
-  return t;
-}
-
-// ============================================================================
 // FTS5 Catch-up
 // ============================================================================
 
@@ -197,120 +185,118 @@ function memoryPressure(): boolean {
  * "loses" is the embed pass that the lock-holder will run anyway.
  */
 export async function runEmbeddingBackfill(): Promise<void> {
-  if (!tryAcquireEmbedLock()) {
-    writeStatus({ phase: 'embedding', note: 'another embed process holds the lock — yielding' });
-    return;
-  }
+  let drained = false;
+  const held = await withEmbedLock(
+    async () => { drained = await backfillUnderLock(); },
+    () => drained && getUnembeddedMessages(1).length > 0,
+  );
+  if (!held) writeStatus({ phase: 'embedding', note: 'another embed process holds the lock — yielding' });
+}
 
+/** Returns true when nothing waits any more, false when it stopped before that. */
+async function backfillUnderLock(): Promise<boolean> {
   // Attended/installer backfill retries failed content only after owning the
   // lock; automatic Stop/T2 drains retain their durable cooldown.
   resetEmbedRetries();
-  const heartbeat = startLockHeartbeat(embedLockPath());
 
+  // Nothing to embed → never pay for the binary/model download. `repair
+  // --full` and `backfill --auto-embed` reach here on every run; before the
+  // embed-lock ENOENT was fixed they returned at the lock instead, which is
+  // what used to keep a zero-gap repair off the network.
+  if (getUnembeddedMessages(1).length === 0) {
+    const { gapCount, totalMessages } = getEmbeddingGapStats();
+    writeStatus({ phase: 'done', gapCount, totalMessages, estimatedSecondsRemaining: 0 });
+    return true;
+  }
+
+  // Download binary + model if needed
+  writeStatus({ phase: 'downloading-model', stoppedByMemoryPressure: false, stoppedByError: undefined });
   try {
-    // Nothing to embed → never pay for the binary/model download. `repair
-    // --full` and `backfill --auto-embed` reach here on every run; before the
-    // embed-lock ENOENT was fixed they returned at the lock instead, which is
-    // what used to keep a zero-gap repair off the network.
-    if (getUnembeddedMessages(1).length === 0) {
-      const { gapCount, totalMessages } = getEmbeddingGapStats();
-      writeStatus({ phase: 'done', gapCount, totalMessages, estimatedSecondsRemaining: 0 });
-      return;
+    await ensureBinary();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log({ source: 'recall-catchup', level: 'warn', summary: `Binary download failed: ${msg}` });
+    writeStatus({ phase: 'done', gapCount: status.gapCount, stoppedByError: `Binary download failed: ${msg}` });
+    return false;
+  }
+  try {
+    await ensureModel();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log({ source: 'recall-catchup', level: 'warn', summary: `Model download failed: ${msg}` });
+    writeStatus({ phase: 'done', gapCount: status.gapCount, stoppedByError: `Model download failed: ${msg}` });
+    return false;
+  }
+
+  writeStatus({ phase: 'embedding', embeddedSoFar: 0 });
+
+  let drained = false;
+  let totalEmbedded = 0;
+  let consecutiveFailures = 0;
+  const embedStartTime = Date.now();
+
+  let rounds = 0;
+  while (!cancelRequested && !memoryPressure() && rounds++ < 10_000) {
+    // Fetch 2 batches worth of messages, split into concurrent work
+    const allMessages = getUnembeddedMessages(CATCHUP_BATCH_SIZE * 2);
+    if (allMessages.length === 0) { drained = true; break; }
+
+    // Split into up to 2 batches for concurrent processing
+    const batches: Array<typeof allMessages> = [];
+    for (let i = 0; i < allMessages.length; i += CATCHUP_BATCH_SIZE) {
+      batches.push(allMessages.slice(i, i + CATCHUP_BATCH_SIZE));
     }
 
-    // Download binary + model if needed
-    writeStatus({ phase: 'downloading-model', stoppedByMemoryPressure: false, stoppedByError: undefined });
     try {
-      await ensureBinary();
+      const results = await Promise.all(batches.map(b => embedMessageBatch(b)));
+      const batchTotal = results.reduce((sum, n) => sum + n, 0);
+      if (batchTotal === 0) throw new Error('Embedding made no progress; pending messages remain searchable by keyword');
+      totalEmbedded += batchTotal;
+      consecutiveFailures = 0;
+
+      const elapsed = (Date.now() - embedStartTime) / 1000;
+      const rate = totalEmbedded / elapsed;
+      const remaining = status.gapCount - totalEmbedded;
+      const estSeconds = rate > 0 ? Math.round(remaining / rate) : 0;
+      writeStatus({
+        embeddedSoFar: totalEmbedded,
+        estimatedSecondsRemaining: Math.max(0, estSeconds),
+      });
     } catch (err) {
+      consecutiveFailures++;
       const msg = err instanceof Error ? err.message : String(err);
-      log({ source: 'recall-catchup', level: 'warn', summary: `Binary download failed: ${msg}` });
-      writeStatus({ phase: 'done', gapCount: status.gapCount, stoppedByError: `Binary download failed: ${msg}` });
-      return;
-    }
-    try {
-      await ensureModel();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      log({ source: 'recall-catchup', level: 'warn', summary: `Model download failed: ${msg}` });
-      writeStatus({ phase: 'done', gapCount: status.gapCount, stoppedByError: `Model download failed: ${msg}` });
-      return;
-    }
-
-    writeStatus({ phase: 'embedding', embeddedSoFar: 0 });
-
-    let totalEmbedded = 0;
-    let consecutiveFailures = 0;
-    const embedStartTime = Date.now();
-
-    let rounds = 0;
-    while (!cancelRequested && !memoryPressure() && rounds++ < 10_000) {
-      // Fetch 2 batches worth of messages, split into concurrent work
-      const allMessages = getUnembeddedMessages(CATCHUP_BATCH_SIZE * 2);
-      if (allMessages.length === 0) break;
-
-      // Split into up to 2 batches for concurrent processing
-      const batches: Array<typeof allMessages> = [];
-      for (let i = 0; i < allMessages.length; i += CATCHUP_BATCH_SIZE) {
-        batches.push(allMessages.slice(i, i + CATCHUP_BATCH_SIZE));
-      }
-
-      try {
-        const results = await Promise.all(batches.map(b => embedMessageBatch(b)));
-        const batchTotal = results.reduce((sum, n) => sum + n, 0);
-        if (batchTotal === 0) throw new Error('Embedding made no progress; pending messages remain searchable by keyword');
-        totalEmbedded += batchTotal;
-        consecutiveFailures = 0;
-
-        const elapsed = (Date.now() - embedStartTime) / 1000;
-        const rate = totalEmbedded / elapsed;
-        const remaining = status.gapCount - totalEmbedded;
-        const estSeconds = rate > 0 ? Math.round(remaining / rate) : 0;
-        writeStatus({
-          embeddedSoFar: totalEmbedded,
-          estimatedSecondsRemaining: Math.max(0, estSeconds),
-        });
-      } catch (err) {
-        consecutiveFailures++;
-        const msg = err instanceof Error ? err.message : String(err);
+      log({
+        source: 'recall-catchup',
+        level: 'warn',
+        summary: `Embed batch failed (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}): ${msg}`,
+      });
+      if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
         log({
           source: 'recall-catchup',
           level: 'warn',
-          summary: `Embed batch failed (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}): ${msg}`,
+          summary: `Embedding stopped after ${MAX_CONSECUTIVE_FAILURES} consecutive failures`,
         });
-        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-          log({
-            source: 'recall-catchup',
-            level: 'warn',
-            summary: `Embedding stopped after ${MAX_CONSECUTIVE_FAILURES} consecutive failures`,
-          });
-          const shortMsg = msg.length > 120 ? msg.slice(0, 120) + '…' : msg;
-          writeStatus({ stoppedByError: `Embedding failed repeatedly — ${shortMsg}` });
-          break;
-        }
+        const shortMsg = msg.length > 120 ? msg.slice(0, 120) + '…' : msg;
+        writeStatus({ stoppedByError: `Embedding failed repeatedly — ${shortMsg}` });
+        break;
       }
     }
-
-    if (!cancelRequested && memoryPressure()) {
-      writeStatus({ stoppedByMemoryPressure: true });
-    }
-
-    log({
-      source: 'recall-catchup',
-      level: 'info',
-      summary: `runEmbeddingBackfill complete — ${totalEmbedded} messages vectorized`,
-      data: { totalEmbedded, cancelled: cancelRequested },
-    });
-
-    const { gapCount, totalMessages } = getEmbeddingGapStats();
-    writeStatus({ phase: 'done', gapCount, totalMessages, estimatedSecondsRemaining: 0 });
-  } finally {
-    clearInterval(heartbeat);
-    // Kill llama-server BEFORE releasing the lock so the next embed-pending
-    // child doesn't briefly run two servers in parallel (~1.5 GB each).
-    try { await disposeEmbedder(); } catch { /* ignore */ }
-    releaseEmbedLock();
   }
+
+  if (!cancelRequested && memoryPressure()) {
+    writeStatus({ stoppedByMemoryPressure: true });
+  }
+
+  log({
+    source: 'recall-catchup',
+    level: 'info',
+    summary: `runEmbeddingBackfill complete — ${totalEmbedded} messages vectorized`,
+    data: { totalEmbedded, cancelled: cancelRequested },
+  });
+
+  const { gapCount, totalMessages } = getEmbeddingGapStats();
+  writeStatus({ phase: 'done', gapCount, totalMessages, estimatedSecondsRemaining: 0 });
+  return drained;
 }
 
 // ============================================================================

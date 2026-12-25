@@ -6,7 +6,7 @@ import { _setTestRoot, dbPath } from '../../src/paths.js';
 import { _resetDb, getDb } from '../../src/db.js';
 import { ingestSessionMessages, embedMessageBatch, embedSessionMessages } from '../../src/recall/message-ingest.js';
 import { getMessageByUuid, insertMessages, insertMessageVectors } from '../../src/recall/message-store.js';
-import { getUnembeddedMessages } from '../../src/recall/embed-queue.js';
+import { getUnembeddedMessages, loadEmbedInputs } from '../../src/recall/embed-queue.js';
 import { parseJsonlFile, readLinesFromOffset } from '../../src/adapters/claude/jsonl-reader.js';
 import { parseCodexJsonlFile } from '../../src/adapters/codex/codex-jsonl-reader.js';
 import { readEmbedFailure } from '../../src/recall/embed-failures.js';
@@ -92,7 +92,9 @@ it('strips NUL at ingest and on legacy adjacency input before any embed backend'
     expect(texts.every(t => !t.includes('\0'))).toBe(true);
     return texts.map(() => new Float32Array([1, 0]));
   });
-  expect(await embedMessageBatch([{ message_id: 'nul-first', message_text: 'legacy\0text' }])).toBe(1);
+  // A row from before NUL was stripped at ingest.
+  getDb(dbPath()).run("UPDATE messages SET message_text = 'legacy' || char(0) || 'text' WHERE message_id = 'nul-first'");
+  expect(await embedMessageBatch(loadEmbedInputs(['nul-first']))).toBe(1);
 });
 
 it('bounds failed row retries, releases later candidates, and leaves diagnostic evidence', async () => {
@@ -107,7 +109,7 @@ it('bounds failed row retries, releases later candidates, and leaves diagnostic 
   expect(await embedSessionMessages('permanent-failure')).toBe(0);
   expect(embedBatch).toHaveBeenCalledTimes(9);
   embedBatch.mockResolvedValue([new Float32Array([1, 0])]);
-  expect(await embedMessageBatch([{ message_id: ids[0]!, message_text: 'recovered' }])).toBe(1);
+  expect(await embedMessageBatch(loadEmbedInputs([ids[0]!]))).toBe(1);
   expect(readEmbedFailure()).toBeNull();
 });
 

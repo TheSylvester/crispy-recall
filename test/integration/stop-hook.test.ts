@@ -23,7 +23,7 @@
  * The hook bundle is run from disk (`dist/stop-hook.js`) so the test exercises
  * the same code path Claude Code triggers in production.
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -225,24 +225,19 @@ describe('malformed Stop payload fail-open contract', () => {
   });
 });
 
-describe('the child after a Stop', () => {
-  it('scans the transcripts at once only when the ingest failed', async () => {
-    const home = join(tmpdir(), `recall-stop-child-${randomUUID()}`);
+describe('a Stop whose ingest failed', () => {
+  it('asks for a transcript scan', async () => {
+    const home = join(tmpdir(), `recall-stop-failed-${randomUUID()}`);
     try {
-      const argv = join(home, 'argv.json');
-      mkdirSync(join(home, 'bin'), { recursive: true });
-      writeFileSync(join(home, 'bin', 'embed-pending.js'),
-        `const fs=require('fs');fs.writeFileSync(${JSON.stringify(argv + '.tmp')}, JSON.stringify(process.argv.slice(2)));fs.renameSync(${JSON.stringify(argv + '.tmp')}, ${JSON.stringify(argv)});`);
-      const childArgs = async (transcriptPath: string) => {
-        rmSync(argv, { force: true });
-        await runHook({ session_id: 'sess', transcript_path: transcriptPath, hook_event_name: 'Stop' }, { ...process.env, RECALL_HOME: home });
-        await vi.waitFor(() => expect(existsSync(argv)).toBe(true), 5_000);
-        return JSON.parse(readFileSync(argv, 'utf8'));
-      };
+      mkdirSync(home, { recursive: true });
+      const request = join(home, 'run', 'scan-request');
+      const stop = (path: string) => runHook({ session_id: 'sess', transcript_path: path, hook_event_name: 'Stop' }, { ...process.env, RECALL_HOME: home });
       const transcript = join(home, 'sess.jsonl');
-      writeFileSync(transcript, makeClaudeJsonl('sess', 'child'));
-      expect(await childArgs(transcript)).toEqual(['sess']);
-      expect(await childArgs(join(home, 'gone.jsonl'))).toEqual(['sess', '--scan']);
+      writeFileSync(transcript, makeClaudeJsonl('sess', 'stop'));
+      await stop(transcript);
+      expect(existsSync(request)).toBe(false);
+      expect((await stop(join(home, 'gone.jsonl'))).exitCode).toBe(0);
+      expect(existsSync(request)).toBe(true);
     } finally { rmSync(home, { recursive: true, force: true }); }
   }, 20_000);
 });

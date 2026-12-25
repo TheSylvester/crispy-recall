@@ -41,7 +41,8 @@ import type {
   MessageRecord, MessageVectorRecord, SessionAliasRecord, SessionProvenanceRecord,
 } from './message-store.js';
 import { classifySession, type HookContext } from './session-classifier.js';
-import { DOC_PREFIX, EMBED_VERSION, buildEmbedText } from './embed-config.js';
+import { DOC_PREFIX, EMBED_VERSION } from './embed-config.js';
+import { loadEmbedInputs, type UnembeddedMessage } from './embed-queue.js';
 import { getDb, openReadonlyDb } from '../db.js';
 import { dbPath } from '../paths.js';
 import { normalizePath } from '../url-path-resolver.js';
@@ -432,7 +433,7 @@ const MAX_EMBED_BATCH = 10;
 const SAFE_EMBED_CHARS = 6_000;
 
 /**
- * Embed pre-truncated rows into vector records, resilient to a single oversized
+ * Embed messages into vector records, resilient to a single oversized
  * message. Fast path embeds the whole batch in one call. If that throws — e.g.
  * one input exceeds the embed server's physical batch and the request 500s,
  * which would otherwise fail (and stall) every message behind it — fall back to
@@ -441,9 +442,7 @@ const SAFE_EMBED_CHARS = 6_000;
  * that fail even then (transient: server down) are skipped and retried by the
  * next sweep.
  */
-async function embedRowsResilient(
-  rows: Array<{ messageId: string; text: string }>,
-): Promise<MessageVectorRecord[]> {
+async function embedRowsResilient(messages: UnembeddedMessage[]): Promise<MessageVectorRecord[]> {
   const { embedBatch } = await import('./embedder.js');
   const { quantizeToQ8, computeNorm } = await import('./quantize.js');
 
@@ -451,27 +450,31 @@ async function embedRowsResilient(
   // here so it survives both the whole-batch path and the SAFE_EMBED_CHARS
   // fallback slice (which slices from index 0, keeping the prefix at the front).
   // Only the embed *input* is prefixed; the stored message_text is untouched.
-  rows = rows.map((r) => ({ messageId: r.messageId, text: DOC_PREFIX + r.text.replaceAll('\0', '') }));
+  const rows = messages.map((m) => ({
+    messageId: m.message_id,
+    input: m.embed_text,
+    text: DOC_PREFIX + m.embed_text.trim().slice(0, MAX_EMBED_CHARS),
+  }));
 
-  const toRecord = (messageId: string, f32: Float32Array): MessageVectorRecord => {
+  const toRecord = ({ messageId, input }: { messageId: string; input: string }, f32: Float32Array): MessageVectorRecord => {
     const { q8, scale } = quantizeToQ8(f32);
     recordEmbedSuccess(messageId);
-    return { messageId, embeddingQ8: q8, norm: computeNorm(f32), quantScale: scale };
+    return { messageId, input, embeddingQ8: q8, norm: computeNorm(f32), quantScale: scale };
   };
 
   try {
     const vectors = await embedBatch(rows.map(r => r.text));
-    return rows.map((r, j) => toRecord(r.messageId, vectors[j]!));
+    return rows.map((r, j) => toRecord(r, vectors[j]!));
   } catch {
     const records: MessageVectorRecord[] = [];
     for (const r of rows) {
       try {
         const [v] = await embedBatch([r.text]);
-        records.push(toRecord(r.messageId, v!));
+        records.push(toRecord(r, v!));
       } catch {
         try {
           const [v] = await embedBatch([r.text.slice(0, SAFE_EMBED_CHARS)]);
-          records.push(toRecord(r.messageId, v!));
+          records.push(toRecord(r, v!));
         } catch (err) {
           recordEmbedFailure(r.messageId, String(err));
           log({
@@ -507,51 +510,25 @@ export async function embedSessionMessages(
 ): Promise<number> {
   const d = getDb(dbPath());
 
-  // Only fetch messages that don't have vectors yet (unless force). The
-  // correlated prev_text subquery fetches the immediately-preceding turn so
-  // buildEmbedText can context-enrich short messages (embed input only).
+  // Only fetch messages that don't have vectors yet (unless force).
   // HOT-only (force included): agent leaves are never embedded — a forced
   // re-embed of a leaf session must be a no-op, not a resurrection.
   const rows = d.all(
-    force
-      ? `SELECT m.message_id, m.message_text,
-           (SELECT p.message_text FROM messages p
-             WHERE p.session_id = m.session_id AND p.message_seq < m.message_seq AND p.retrieval_class = 'hot'
-             ORDER BY p.message_seq DESC LIMIT 1) AS prev_text
-         FROM messages m WHERE m.session_id = ? AND m.retrieval_class = 'hot' ORDER BY m.message_seq ASC`
-      : `SELECT m.message_id, m.message_text,
-           (SELECT p.message_text FROM messages p
-             WHERE p.session_id = m.session_id AND p.message_seq < m.message_seq AND p.retrieval_class = 'hot'
-             ORDER BY p.message_seq DESC LIMIT 1) AS prev_text
-         FROM messages m
-         WHERE m.session_id = ? AND m.retrieval_class = 'hot'
-           AND NOT EXISTS (SELECT 1 FROM message_vectors mv WHERE mv.message_id = m.message_id AND mv.embed_version = ?)
-         ORDER BY m.message_seq ASC`,
-    force ? [sessionId] : [sessionId, EMBED_VERSION],
-  ) as Array<Record<string, unknown>>;
+    `SELECT m.message_id, m.message_text FROM messages m
+     WHERE m.session_id = ? AND m.retrieval_class = 'hot'
+       ${force ? '' : `AND NOT EXISTS (SELECT 1 FROM message_vectors mv WHERE mv.message_id = m.message_id AND mv.embed_version = ${EMBED_VERSION})`}
+     ORDER BY m.message_seq ASC`,
+    [sessionId],
+  ) as Array<{ message_id: string; message_text: string }>;
 
   const exhausted = new Set(force ? [] : exhaustedEmbedMessageIds());
-  const validRows: Array<{ messageId: string; text: string }> = [];
-  for (const r of rows) {
-    if (exhausted.has(r.message_id as string)) continue;
-    const messageText = (r.message_text as string).trim();
-    if (!messageText) continue;
-    const prevText = (r.prev_text as string) ?? null;
-    const embedText = buildEmbedText(messageText, prevText);
-    validRows.push({
-      messageId: r.message_id as string,
-      text: embedText.length > MAX_EMBED_CHARS ? embedText.slice(0, MAX_EMBED_CHARS) : embedText,
-    });
-  }
-  if (validRows.length === 0) return 0;
-
+  const ids = rows.filter(r => !exhausted.has(r.message_id) && r.message_text.trim()).map(r => r.message_id);
   // Cap batch size to avoid memory spikes (rest catches up on next turn)
-  if (validRows.length > MAX_EMBED_BATCH) {
-    validRows.length = MAX_EMBED_BATCH;
-  }
+  const messages = loadEmbedInputs(ids.slice(0, MAX_EMBED_BATCH));
+  if (messages.length === 0) return 0;
 
   // Embed (resilient: one oversized message can't fail the whole batch)
-  const records = await embedRowsResilient(validRows);
+  const records = await embedRowsResilient(messages);
 
   // Insert
   insertMessageVectors(records);
@@ -565,33 +542,21 @@ export async function embedSessionMessages(
  * single llama-embedding process spawn. Callers are responsible for fetching
  * messages (via getUnembeddedMessages) and managing concurrency.
  *
- * @param messages  Array of { message_id, message_text } to embed.
+ * @param messages  What getUnembeddedMessages returned.
  * @returns         Number of messages successfully embedded.
  */
-export async function embedMessageBatch(
-  messages: Array<{ message_id: string; message_text: string; embed_text?: string }>,
-): Promise<number> {
+export async function embedMessageBatch(messages: UnembeddedMessage[]): Promise<number> {
   if (messages.length === 0) return 0;
 
-  const truncated: Array<{ messageId: string; text: string }> = [];
-  for (const m of messages) {
-    // Embed the context-enriched input when present (from getUnembeddedMessages
-    // via buildEmbedText); fall back to raw message_text otherwise.
-    const text = (m.embed_text ?? m.message_text).trim();
-    if (!text) continue;
-    truncated.push({
-      messageId: m.message_id,
-      text: text.length > MAX_EMBED_CHARS ? text.slice(0, MAX_EMBED_CHARS) : text,
-    });
-  }
-  if (truncated.length === 0) {
+  const embeddable = messages.filter(m => m.embed_text.trim());
+  if (embeddable.length === 0) {
     for (const m of messages) recordEmbedFailure(m.message_id, 'No non-whitespace embedding input');
     return 0;
   }
 
   // Resilient embed: a single message that still exceeds the token budget after
   // truncation no longer 500s the whole batch (and stalls the backfill).
-  const records = await embedRowsResilient(truncated);
+  const records = await embedRowsResilient(embeddable);
 
   insertMessageVectors(records);
   return records.length;
