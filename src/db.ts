@@ -783,6 +783,8 @@ function ensureSchema(db: RecallDb): void {
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    // Another process, maybe of a later release, completed it while this one waited.
+    if (isSchemaCurrent(db)) { db.exec('COMMIT'); return; }
     db.exec(RETRIEVAL_SCHEMA_DDL.tables);
     db.exec(RETRIEVAL_SCHEMA_DDL.fts);
 

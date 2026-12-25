@@ -1,5 +1,5 @@
 /** A database with a complete schema is opened without the write lock. */
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -44,6 +44,21 @@ it.each([
   getDb(dbPath()).exec(`DROP TABLE embed_queue; DROP TRIGGER messages_fts_ai; ${sql}`);
   _resetDb();
   expect(objects()).toEqual(complete);
+});
+
+it('leaves the mark of a later release that came while it waited for the lock', () => {
+  const mark = () => getDb(dbPath()).get("SELECT value FROM schema_meta WHERE key = 'schema_version'").value as string;
+  const later = mark().replace(/^\d+/, '99');
+  getDb(dbPath()).run("DELETE FROM schema_meta WHERE key = 'schema_version'");
+  _resetDb();
+  const other = new Database(dbPath());
+  const exec = Database.prototype.exec;
+  const spy = vi.spyOn(Database.prototype, 'exec').mockImplementation(function (this: Database.Database, sql) {
+    if (sql === 'BEGIN IMMEDIATE') other.prepare("INSERT OR IGNORE INTO schema_meta VALUES ('schema_version', ?)").run(later);
+    return exec.call(this, sql);
+  });
+  try { expect(mark()).toBe(later); } finally { spy.mockRestore(); other.close(); }
+  expect(mark()).toBe(later);
 });
 
 it('gets a damaged stem table back from the integrity repair', () => {
