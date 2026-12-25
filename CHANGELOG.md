@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.6 — 2026-12-25
+
+- Storing a long session again takes about a tenth of the time.
+- Reading a session by the first characters of its id uses the index.
+
 ## 0.5.5 — 2026-12-25
 
 - `--all` searches are faster: the semantic scan reads only vectors and looks up
