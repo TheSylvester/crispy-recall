@@ -68,8 +68,13 @@ afterAll(() => {
 beforeEach(() => { reads.length = 0; });
 
 const sha = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex');
-/** The file system's clock is coarse. */
-const wait = (): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12); };
+/** Until the file system's clock, which is coarse, has gone on. */
+function wait(): void {
+  const probe = join(sandbox, 'clock');
+  const now = (): bigint => { writeFileSync(probe, ''); return statSync(probe, { bigint: true }).ctimeNs; };
+  const start = now();
+  while (now() === start) { /* some milliseconds */ }
+}
 
 interface Push { offset?: number; reset?: boolean; final?: boolean; swap?: (newFile: string) => void }
 
