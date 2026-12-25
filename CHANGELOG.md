@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.4 — 2026-12-25
+
+- A search no longer waits for another writer when it opens the index. Before,
+  it could fail after five seconds behind a long write.
+- `recall repair --full` deletes nothing any more. It reads every transcript
+  again, adds missing messages and corrects Claude and Gemini messages whose
+  text differs, so sessions without a transcript keep their history.
+- Hub: a satellite transcript over 8 MB that was rewritten now replaces the old
+  copy in one step. Before, old and new messages of the session stayed mixed.
+- A message with an unreadable time is indexed with the time of the message
+  before it, and no longer drops the vectors of its session.
+- After a read error a Codex sub-agent no longer turns into a normal session.
+- An embedding process that hangs is ended after a time limit.
+
 ## 0.5.3 — 2026-12-25
 
 - Messages that wait for a vector are now kept in a queue. The background
