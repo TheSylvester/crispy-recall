@@ -31,7 +31,6 @@ import { adaptCodexJsonlRecords } from '../adapters/codex/codex-jsonl-adapter.js
 import { parseCodexJsonlPart, type CodexJsonlEnvelope } from '../adapters/codex/codex-jsonl-reader.js';
 import type { JsonlPart } from '../adapters/jsonl-records.js';
 import type { TranscriptEntry } from '../transcript.js';
-import { fileIdentity } from './mirror-reset.js';
 import type { TranscriptVendor } from './transcript-layout.js';
 
 /** Ten days of pushes from four satellites needed 500 to read almost nothing twice. */
@@ -84,6 +83,8 @@ function fileStamp(path: string): string | null {
   } catch { return null; }
 }
 
+const inode = (stamp: string): string => stamp.split(':', 2).join(':');
+
 /** The points of one daemon, by transcript path. The least recently used go first. */
 export class ResumePoints {
   private readonly points = new Map<string, ResumePoint>();
@@ -108,11 +109,10 @@ export class ResumePoints {
    */
   append<T>(path: string, write: () => T): T {
     const point = this.take(path);
-    const file = fileIdentity(path);
-    const known = point?.stamp === fileStamp(path);
+    const before = fileStamp(path);
     const result = write();
     const stamp = fileStamp(path);
-    if (point && known && stamp && fileIdentity(path) === file) this.put(path, { ...point, stamp });
+    if (point && stamp && point.stamp === before && inode(stamp) === inode(before)) this.put(path, { ...point, stamp });
     return result;
   }
 }

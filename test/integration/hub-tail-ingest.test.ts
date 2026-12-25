@@ -288,15 +288,13 @@ describe('the whole mirror is read', () => {
     expect(t.points.take(t.mirror)).toBeUndefined();
   });
 
-  it('after a read that no point can describe, and the read still counts', async () => {
+  it('after a read whose point cannot be made, and the read still counts', async () => {
     const t = transcript('claude');
     await t.push(t.say(0, 'a'));
-    // As text both ids are the same, so the second message is not stored again.
-    const deep = `${'{"a":'.repeat(10_000)}1${'}'.repeat(10_000)}`;
-    const nested = t.say(3, 'd', { uuid: 'DEEP' }).replace('"DEEP"', deep);
-    expect(await t.push(t.say(1, 'b', { uuid: `session:${t.sid}:[object Object]` }) + t.say(2, 'c') + nested)).toBe('tail');
-    expect(t.texts()).toEqual(['a', 'c', 'b']); // a repeated id moves its message to the later place
-    expect(t.points.take(t.mirror)).toBeUndefined();
+    const fault = () => { vi.spyOn(t.points, 'put').mockImplementationOnce(() => { throw new Error('no point'); }); };
+    expect(await t.push(t.say(1, 'b'), {}, fault)).toBe('tail');
+    expect(t.texts()).toEqual(['a', 'b']);
+    expect(await t.push(t.say(2, 'c'))).toBe('no-point');
   });
 
   it('when the file is taken for another session', async () => {
