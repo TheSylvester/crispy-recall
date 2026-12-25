@@ -1,5 +1,4 @@
 import type { TranscriptVendor } from './transcript-layout.js';
-import { exhaustedEmbedMessageIds } from './embed-failures.js';
 /**
  * Message Store — Message-level persistence for the recall pipeline
  *
@@ -24,7 +23,8 @@ import { dbPath, ensureDir as ensureRecallDir } from '../paths.js';
 import { sanitizeFts5Query } from './query-sanitizer.js';
 import { dotProductQ8 } from './quantize.js';
 import { TopN } from './top-n.js';
-import { EMBED_VERSION, buildEmbedText } from './embed-config.js';
+import { EMBED_VERSION } from './embed-config.js';
+import { NEEDS_VECTOR_SQL, dequeueEmbedded, requeueSession } from './embed-queue.js';
 
 // ============================================================================
 // Types
@@ -217,6 +217,7 @@ export function insertMessages(
         m.project_key ?? null,
       ]) as { changes: number }).changes;
     }
+    for (const sid of invalidatedSessions) requeueSession(d, sid);
 
     if (opts?.provenance) {
       const p = opts.provenance;
@@ -781,6 +782,7 @@ export function insertMessageVectors(records: MessageVectorRecord[]): void {
         r.messageId,
       ]);
     }
+    dequeueEmbedded(d, records.map(r => r.messageId));
     d.exec('COMMIT');
   } catch (e) {
     d.exec('ROLLBACK');
@@ -1028,15 +1030,6 @@ export function getIndexedSessionIds(): Set<string> {
   }
 }
 
-/** Floor for embedding a message by its OWN length. A short message below this is
- *  embedded ONLY if it is ENRICHABLE — i.e. it has a preceding turn whose context
- *  buildEmbedText prepends to give it semantic surface. A context-starved isolated
- *  fragment (short AND no preceding turn) is still skipped, so we never embed
- *  context-less trivia. The eligibility predicate
- *    (LENGTH(message_text) >= MIN_EMBED_CHARS OR <has a preceding turn in session>)
- *  is shared verbatim by the three selectors below and mirrored by the LoCoMo harness. */
-const MIN_EMBED_CHARS = 50;
-
 /**
  * Count total indexed messages and messages without embedding vectors.
  * Returns { totalMessages, gapCount } where gapCount is the number of
@@ -1045,17 +1038,10 @@ const MIN_EMBED_CHARS = 50;
 export function getEmbeddingGapStats(): { totalMessages: number; gapCount: number } {
   try {
     // HOT-only: agent rows are never embedded, so they must not count toward
-    // the gap (or the total the gap is judged against). The predecessor
-    // EXISTS is hot-scoped too — embed inputs are built from hot context only.
+    // the gap (or the total the gap is judged against).
     const row = db().get(
-      `SELECT
-        COUNT(*) as total,
-        SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM message_vectors mv WHERE mv.message_id = m.message_id AND mv.embed_version = ?)
-                       AND (LENGTH(m.message_text) >= ${MIN_EMBED_CHARS} OR INSTR(m.message_text, char(0)) > 0
-                            OR EXISTS (SELECT 1 FROM messages p WHERE p.session_id = m.session_id AND p.message_seq < m.message_seq AND p.retrieval_class = 'hot'))
-                       THEN 1 ELSE 0 END) as gap
+      `SELECT COUNT(*) as total, SUM(${NEEDS_VECTOR_SQL}) as gap
        FROM messages m WHERE m.message_text != '' AND m.retrieval_class = 'hot'`,
-      [EMBED_VERSION],
     ) as Record<string, unknown> | undefined;
     return {
       totalMessages: row ? (row.total as number) : 0,
@@ -1074,66 +1060,10 @@ export function getSessionsWithEmbeddingGap(): string[] {
   try {
     const rows = db().all(
       `SELECT DISTINCT m.session_id FROM messages m
-       WHERE m.message_text != ''
-         AND m.retrieval_class = 'hot'
-         AND (LENGTH(m.message_text) >= ${MIN_EMBED_CHARS} OR INSTR(m.message_text, char(0)) > 0
-              OR EXISTS (SELECT 1 FROM messages p WHERE p.session_id = m.session_id AND p.message_seq < m.message_seq AND p.retrieval_class = 'hot'))
-         AND NOT EXISTS (SELECT 1 FROM message_vectors mv WHERE mv.message_id = m.message_id AND mv.embed_version = ?)
+       WHERE ${NEEDS_VECTOR_SQL}
        ORDER BY m.created_at DESC`,
-      [EMBED_VERSION],
     ) as Array<Record<string, unknown>>;
     return rows.map(r => r.session_id as string);
-  } catch {
-    return [];
-  }
-}
-
-export interface UnembeddedMessage {
-  message_id: string;
-  session_id: string;
-  message_text: string;
-  /** The embed INPUT: short messages get adjacency context prepended (see
-   *  buildEmbedText); long messages equal message_text. Stored/FTS text unchanged. */
-  embed_text: string;
-}
-
-/**
- * Fetch unembedded messages across all sessions, most recent first.
- * Skips only context-less trivia: a message short (< MIN_EMBED_CHARS) AND with no
- * preceding turn to enrich from. Enrichable short turns ARE returned.
- *
- * A correlated subquery fetches the immediately-preceding turn's text per row so
- * buildEmbedText can prepend bounded context to short messages — the single
- * source of truth shared with the LoCoMo harness via this `embed_text` field.
- */
-export function getUnembeddedMessages(limit: number): UnembeddedMessage[] {
-  try {
-    const rows = db().all(
-      `SELECT m.message_id, m.session_id, m.message_text,
-         (SELECT p.message_text FROM messages p
-           WHERE p.session_id = m.session_id AND p.message_seq < m.message_seq AND p.retrieval_class = 'hot'
-           ORDER BY p.message_seq DESC LIMIT 1) AS prev_text
-       FROM messages m
-       WHERE m.message_text != ''
-         AND m.message_id NOT IN (SELECT value FROM json_each(?))
-         AND m.retrieval_class = 'hot'
-         AND (LENGTH(m.message_text) >= ${MIN_EMBED_CHARS} OR INSTR(m.message_text, char(0)) > 0
-              OR EXISTS (SELECT 1 FROM messages p2 WHERE p2.session_id = m.session_id AND p2.message_seq < m.message_seq AND p2.retrieval_class = 'hot'))
-         AND NOT EXISTS (SELECT 1 FROM message_vectors mv WHERE mv.message_id = m.message_id AND mv.embed_version = ?)
-       ORDER BY m.created_at DESC
-       LIMIT ?`,
-      [JSON.stringify(exhaustedEmbedMessageIds()), EMBED_VERSION, limit],
-    ) as Array<Record<string, unknown>>;
-    return rows.map(r => {
-      const message_text = r.message_text as string;
-      const prev_text = (r.prev_text as string) ?? null;
-      return {
-        message_id: r.message_id as string,
-        session_id: r.session_id as string,
-        message_text,
-        embed_text: buildEmbedText(message_text, prev_text),
-      };
-    });
   } catch {
     return [];
   }

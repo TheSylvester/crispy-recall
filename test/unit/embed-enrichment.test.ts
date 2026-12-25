@@ -16,7 +16,7 @@ import { randomUUID } from 'node:crypto';
 
 import { _setTestRoot, dbPath } from '../../src/paths.js';
 import { _resetDb, getDb } from '../../src/db.js';
-import { getUnembeddedMessages } from '../../src/recall/message-store.js';
+import { getUnembeddedMessages } from '../../src/recall/embed-queue.js';
 
 let recallHome: string;
 let restoreRoot: () => void;

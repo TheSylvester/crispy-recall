@@ -15,20 +15,21 @@ beforeEach(() => {
   const fd = openSync(join(home, 'models/nomic-embed-text-v1.5.Q8_0.gguf'), 'w'); ftruncateSync(fd, 101_000_000); closeSync(fd);
 });
 afterEach(() => { _resetDb(); restore(); rmSync(home, { recursive: true, force: true }); });
-function run(fail: boolean, sessionId?: string) {
+function run(fail: boolean, sessionId?: string, preload: string[] = []) {
   for (const name of ['llama-embedding', 'llama-server']) {
     const path = join(home, 'bin', name);
     writeFileSync(path, `#!${process.execPath}\nconst fs=require('node:fs');\n${fail ? 'process.exit(1);' : ''}\nconst a=process.argv;let p=a[a.indexOf('-p')+1];if(a.includes('-f'))p=fs.readFileSync(a[a.indexOf('-f')+1],'utf8');\nprocess.stdout.write(JSON.stringify(p.split('<#sep#>').map(()=>Array.from({length:768},(_,i)=>i===0?1:0))));\n`);
     chmodSync(path, 0o755);
   }
   _resetDb();
-  return spawnSync(process.execPath, ['--require', MEMORY_FIXTURE, join(__dirname, '../../dist/embed-pending.js'), ...(sessionId ? [sessionId] : [])], {
+  return spawnSync(process.execPath, [...[MEMORY_FIXTURE, ...preload].flatMap(f => ['--require', f]), join(__dirname, '../../dist/embed-pending.js'), ...(sessionId ? [sessionId] : [])], {
     env: { ...process.env, RECALL_HOME: home, RECALL_REMOTE_ROOT: join(home, 'remote'), CLAUDE_CONFIG_DIR: join(home, 'claude'), CODEX_HOME: join(home, 'codex') }, encoding: 'utf8', timeout: 10_000,
   });
 }
 function seed(text: string) {
   getDb(dbPath()).run('INSERT INTO messages (message_id, session_id, message_seq, message_text, created_at) VALUES (?, ?, 0, ?, 1)', ['seed', 'seed-session', text]);
 }
+const vectorIds = () => getDb(dbPath()).all('SELECT message_id FROM message_vectors ORDER BY message_id').map(r => r.message_id);
 describe.skipIf(process.platform === 'win32')('embed-pending progress', () => {
   it('bounds zero-success retries, reaches T2 scan, exits and releases its lock', () => {
     seed('unavailable backend '.repeat(5));
@@ -54,5 +55,31 @@ describe.skipIf(process.platform === 'win32')('embed-pending progress', () => {
     expect(result.error).toBeUndefined(); expect(result.status, result.stderr).toBe(0);
     expect(getDb(dbPath()).get("SELECT message_id FROM message_vectors WHERE message_id='seed'")).toBeTruthy();
     expect(existsSync(join(home, 'run/embed.lock'))).toBe(false);
+  });
+  it('takes a message whose own child left because the lock was still held', () => {
+    seed('the first message '.repeat(5));
+    // As the lock goes, another process has just ingested a message and its
+    // child has seen the lock. Nothing else will come for that message.
+    const late = join(home, 'late.cjs');
+    const insert = `const D=require(${JSON.stringify(require.resolve('better-sqlite3'))});new D(${JSON.stringify(dbPath())}).prepare("INSERT INTO messages (message_id, session_id, message_seq, message_text, created_at) VALUES ('late','late-session',0,?,2)").run('the late message '.repeat(5))`;
+    writeFileSync(late, `const fs=require('node:fs');const unlink=fs.unlinkSync;let first=true;
+      fs.unlinkSync=p=>{ if(first&&String(p).endsWith('embed.lock')){first=false;require('node:child_process').execFileSync(process.execPath,['-e',${JSON.stringify(insert)}]);} return unlink(p); };`);
+    const result = run(false, undefined, [late]);
+    expect(result.error).toBeUndefined(); expect(result.status, result.stderr).toBe(0);
+    expect(vectorIds()).toEqual(['late', 'seed']);
+    expect(existsSync(join(home, 'run/embed.lock'))).toBe(false);
+  });
+  it('scans the transcripts at most every five minutes', () => {
+    const missed = (id: string) => writeFileSync(join(home, `claude/projects/test/${id}.jsonl`),
+      JSON.stringify({ type: 'user', uuid: id, message: { role: 'user', content: 'a turn that no hook saw '.repeat(4) } }) + '\n');
+    missed('one');
+    expect(run(false).status).toBe(0);
+    expect(vectorIds()).toEqual(['one']);
+    missed('two');
+    expect(run(false).status).toBe(0);
+    expect(vectorIds()).toEqual(['one']);
+    getDb(dbPath()).run("UPDATE schema_meta SET value = value - 300000 WHERE key = 'last_run:t2_scan'");
+    expect(run(false).status).toBe(0);
+    expect(vectorIds()).toEqual(['one', 'two']);
   });
 });

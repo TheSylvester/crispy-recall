@@ -652,11 +652,8 @@ export const RETRIEVAL_SCHEMA_DDL = {
 
     CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_messages_project ON messages(project_id);
-    -- getUnembeddedMessages() orders the whole table by created_at DESC (LIMIT N).
-    -- Without a standalone created_at index SQLite full-scans messages and builds
-    -- a TEMP B-TREE to sort on every call — a ~4s/batch cost that dominates the
-    -- embed drain and every Stop-hook catch-up. This index serves the ORDER BY so
-    -- the planner walks it and early-terminates at LIMIT instead.
+    -- Newest-first walks (grepMessages) and MAX(created_at) end early on this
+    -- index; without it each one scans and sorts the whole table.
     CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
 
     -- session_provenance — durable per-session classification evidence:
@@ -803,6 +800,42 @@ function ensureSchema(db: RecallDb): void {
         if (!hasEmbedVersion()) throw e;
       }
     }
+
+    // ====================================================================
+    // embed_queue — messages that may need a vector (recall/embed-queue.ts)
+    // ====================================================================
+    // The triggers only ADD, and leave to the reader whether a message needs a
+    // vector: they stay in the file, where a change of the embed rules or
+    // version could not reach them. Creating them is instant on any size; the
+    // reader's full check brings in what already waits in an older database.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS embed_queue (
+        message_id TEXT PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS idx_embed_queue_created_at ON embed_queue(created_at);
+
+      CREATE TRIGGER IF NOT EXISTS embed_queue_message_ai AFTER INSERT ON messages
+        WHEN new.retrieval_class = 'hot'
+      BEGIN
+        INSERT OR IGNORE INTO embed_queue(message_id, created_at) VALUES (new.message_id, new.created_at);
+      END;
+
+      -- Named columns: a mass UPDATE of the project columns must not queue rows.
+      CREATE TRIGGER IF NOT EXISTS embed_queue_message_au
+        AFTER UPDATE OF message_text, message_seq, retrieval_class ON messages
+        WHEN new.retrieval_class = 'hot'
+      BEGIN
+        INSERT OR IGNORE INTO embed_queue(message_id, created_at) VALUES (new.message_id, new.created_at);
+      END;
+
+      -- Finds no message, and queues nothing, when the vector goes with it.
+      CREATE TRIGGER IF NOT EXISTS embed_queue_vector_ad AFTER DELETE ON message_vectors BEGIN
+        INSERT OR IGNORE INTO embed_queue(message_id, created_at)
+          SELECT message_id, created_at FROM messages
+          WHERE message_id = old.message_id AND retrieval_class = 'hot';
+      END;
+    `);
 
     // ====================================================================
     // messages.project_key — repo-derived project identity (spec §4.2)

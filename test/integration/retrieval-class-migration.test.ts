@@ -23,7 +23,8 @@ import { _resetDb, getDb, MigrationPendingError } from '../../src/db.js';
 import {
   runRetrievalClassMigration, snapshotDbWalSafe, retrievalMigrationPending,
 } from '../../src/installer/retrieval-class-migration.js';
-import { searchMessagesFts, readSessionMessages, getUnembeddedMessages, getEmbeddingGapStats } from '../../src/recall/message-store.js';
+import { searchMessagesFts, readSessionMessages, getEmbeddingGapStats } from '../../src/recall/message-store.js';
+import { getUnembeddedMessages } from '../../src/recall/embed-queue.js';
 import { listSessions } from '../../src/recall/memory-queries.js';
 import { repairFts, repairVectors, integrityCheck } from '../../src/installer/repair.js';
 import { snapshotDb } from '../../src/installer/upgrade-migrate.js';

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Messages that wait for a vector are now kept in a queue. The background
+  embedder no longer searches the whole index in each round: on a
+  1,000,000-message index a round went from 65 s and 2.9 GB of reads to 0.2 s
+  and 5 MB, so the embedder ends while agents keep working. An index from an
+  older version fills its queue by itself, in the background, on the first
+  run. A full search stays as a daily check.
+- The background scan for turns that a Stop hook missed runs at most every
+  five minutes.
+
 ## 0.5.2 — 2026-12-24
 
 - Searches are faster and use far less memory, most of all with `--all`: the

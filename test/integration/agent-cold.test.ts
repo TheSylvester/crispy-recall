@@ -26,9 +26,10 @@ import { _resetDb, getDb } from '../../src/db.js';
 import { ingestSessionMessages } from '../../src/recall/message-ingest.js';
 import {
   searchMessagesFts, readSessionMessages, getMessageByUuid, grepMessages,
-  getEmbeddingGapStats, getSessionsWithEmbeddingGap, getUnembeddedMessages,
+  getEmbeddingGapStats, getSessionsWithEmbeddingGap,
   insertMessageVectors, searchMessagesSemantic, getEmbedVersionStats,
 } from '../../src/recall/message-store.js';
+import { getUnembeddedMessages } from '../../src/recall/embed-queue.js';
 import { listSessions } from '../../src/recall/memory-queries.js';
 import { mtimeScan } from '../../src/recall/mtime-scan.js';
 import { quantizeToQ8, computeNorm } from '../../src/recall/quantize.js';

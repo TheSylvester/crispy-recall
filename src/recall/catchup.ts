@@ -33,8 +33,8 @@ import { mirrorSweepGuard } from '../hub/sweep.js';
 import {
   getIndexedSessionIds,
   getEmbeddingGapStats,
-  getUnembeddedMessages,
 } from './message-store.js';
+import { getUnembeddedMessages } from './embed-queue.js';
 import { ingestSessionMessages, embedMessageBatch } from './message-ingest.js';
 import { ensureModel, ensureBinary, disposeEmbedder } from './embedder.js';
 import { tryAcquireEmbedLock, releaseEmbedLock, embedLockPath } from './embed-lock.js';

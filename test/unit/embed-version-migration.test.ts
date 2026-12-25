@@ -23,10 +23,10 @@ import { _setTestRoot, dbPath } from '../../src/paths.js';
 import { _resetDb, getDb } from '../../src/db.js';
 import {
   searchMessagesSemantic,
-  getUnembeddedMessages,
   getEmbeddingGapStats,
   getEmbedVersionStats,
 } from '../../src/recall/message-store.js';
+import { getUnembeddedMessages } from '../../src/recall/embed-queue.js';
 import { EMBED_VERSION } from '../../src/recall/embed-config.js';
 
 let recallHome: string;

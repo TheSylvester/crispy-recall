@@ -64,9 +64,9 @@ function marker(): string | undefined {
   return row?.value;
 }
 
-function triggerNames(): string[] {
+function ftsTriggerNames(): string[] {
   return (getDb(dbPath()).all(
-    `SELECT name FROM sqlite_master WHERE type='trigger'`,
+    `SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'messages_fts_%'`,
   ) as Array<{ name: string }>).map((r) => r.name).sort();
 }
 
@@ -164,7 +164,7 @@ describe.skipIf(platform() === 'win32')('repairRekeyProjects', () => {
     // The mirror row keeps the key its satellite derived.
     expect(keyOf('M1')).toBe(MIRROR_KEY);
 
-    expect(triggerNames()).toEqual(['messages_fts_ai', 'messages_fts_ad', 'messages_fts_au'].sort());
+    expect(ftsTriggerNames()).toEqual(['messages_fts_ai', 'messages_fts_ad', 'messages_fts_au'].sort());
     const objects = (getDb(dbPath()).all(
       `SELECT name FROM sqlite_master WHERE name IN ('searchable_messages','messages_fts','messages_fts_vocab')`,
     ) as Array<{ name: string }>).map((x) => x.name).sort();
