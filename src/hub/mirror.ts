@@ -146,11 +146,14 @@ export interface AppendFail {
   prefixMismatch?: true;
 }
 
+/** Unlike existsSync it throws when the disk cannot tell. */
+const exists = (path: string): boolean => statSync(path, { throwIfNoEntry: false }) !== undefined;
+
 /** The file that takes the next bytes: a rewritten transcript is collected
  *  beside the mirror until it is complete (recall/mirror-reset.ts). */
 export function appendTarget(abs: string): string {
   const incoming = incomingPath(abs);
-  return existsSync(incoming) ? incoming : abs;
+  return exists(incoming) ? incoming : abs;
 }
 
 export interface AppendOptions {
@@ -180,7 +183,7 @@ export function appendMirrorBytes(abs: string, body: Buffer, opts: AppendOptions
     if (opts.offset !== 0) return { ok: false, status: 400, reason: 'reset requires offset=0' };
     writeFileSync(incoming, '');
   }
-  const target = appendTarget(abs);
+  const target = opts.reset ? incoming : appendTarget(abs);
   const current = statSync(target, { throwIfNoEntry: false })?.size ?? 0;
   if (opts.offset !== current) return { ok: false, status: 409, size: current, reason: 'offset mismatch' };
   if (current > 0 && opts.samePrefix?.(target) === false) {
@@ -192,6 +195,10 @@ export function appendMirrorBytes(abs: string, body: Buffer, opts: AppendOptions
   let after: string | null;
   try {
     before = fileStamp(fd);
+    if (!before) throw new Error(`no state of ${target}`);
+    // Somebody else can have changed the file during the comparison.
+    const size = sizeOf(before);
+    if (size !== opts.offset) return { ok: false, status: 409, size, reason: 'offset mismatch' };
     let written = 0;
     while (written < body.length) {
       written += writeSync(fd, body, written, body.length - written);
@@ -203,11 +210,11 @@ export function appendMirrorBytes(abs: string, body: Buffer, opts: AppendOptions
   }
   const st = statSync(target);
   const ok: AppendOk = { ok: true, size: st.size, mtimeInt: Math.floor(st.mtimeMs) };
-  if (before && after && sizeOf(after) === sizeOf(before) + body.length) ok.written = { file: target, before, after };
+  if (after && sizeOf(after) === opts.offset + body.length) ok.written = { file: target, before, after };
   if (target === abs) return ok;
   if (!opts.final) return { ...ok, incoming: true };
   // The old copy gets a second name, so that the path is never without a file.
-  if (existsSync(abs)) {
+  if (exists(abs)) {
     const oldCopy = supersededPath(abs, opts.now);
     try { linkSync(abs, oldCopy); } catch { copyFileSync(abs, oldCopy); }
   }

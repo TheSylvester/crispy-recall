@@ -282,7 +282,7 @@ describe('the whole mirror is read', () => {
   it('after an append whose file state cannot be read, and the append still counts', async () => {
     const t = transcript('claude');
     await t.push(t.say(0, 'a'));
-    vi.spyOn(fault, 'fstat').mockImplementationOnce(() => { throw new Error('EIO'); });
+    vi.spyOn(fault, 'fstat').mockImplementationOnce(() => {}).mockImplementationOnce(() => { throw new Error('EIO'); });
     expect(await t.push(t.say(1, 'b'))).toBe('changed');
     expect(t.texts()).toEqual(['a', 'b']);
   });

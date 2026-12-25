@@ -327,7 +327,7 @@ describe('the daemon', () => {
       const r = await req(`http://127.0.0.1:${h.port}`, { method: 'PUT', path: appendPath('claude', rel, offset), headers, body });
       return `${r.status}${r.json().prefixMismatch ? '!' : ''}`;
     };
-    return { abs: mirrorFilePath('sat', 'claude', rel), line: (n: number) => claudeEntry(sid, n, `line ${n}`), put };
+    return { rel, abs: mirrorFilePath('sat', 'claude', rel), line: (n: number) => claudeEntry(sid, n, `line ${n}`), put };
   }
 
   it('accepts the right prefix without a read of the mirror, and refuses a wrong one', async () => {
@@ -367,7 +367,10 @@ describe('the daemon', () => {
     const two = one.replaceAll('1', '2');
     disk.clockStands = true;
     expect(await put(0, one, { reset: true, final: false })).toBe('200');
-    const fault = vi.spyOn(disk, call).mockImplementation(() => { throw new Error('EIO'); });
+    // The first fstat is the one before the bytes.
+    const fault = vi.spyOn(disk, call);
+    if (call === 'fstat') fault.mockImplementationOnce(() => {});
+    fault.mockImplementationOnce(() => { throw new Error('EIO'); });
     expect(await put(0, two, { reset: true, final: false })).toBe(call === 'fsync' ? '500' : '200');
     fault.mockRestore();
     expect(readFileSync(appendTarget(abs), 'utf8')).toBe(two);
@@ -375,13 +378,52 @@ describe('the daemon', () => {
     expect(await put(one.length, line(3), { prefix: sha(two) })).toBe('200');
   });
 
-  it('writes nothing when it cannot learn the size of the mirror', async () => {
+  it('writes nothing when it cannot learn which file takes the bytes, or its size', async () => {
     const { abs, line, put } = satellite();
-    await put(0, line(0));
-    const fault = vi.spyOn(disk, 'stat').mockImplementation(file => { if (file === abs) throw new Error('EIO'); });
-    expect(await put(0, line(1))).toBe('500');
-    expect(await put(line(0).length, line(1), { prefix: sha(line(1)) })).toBe('500');
+    const old = line(0);
+    const other = old.replaceAll('line', 'LINE');
+    await put(0, old);
+    const refuses = async () => {
+      expect(await put(0, line(1))).toBe('500');
+      expect(await put(old.length, line(1))).toBe('500');
+      expect(await put(old.length, line(1), { prefix: sha(old) })).toBe('500');
+    };
+    const unknown = (path: string) => vi.spyOn(disk, 'stat').mockImplementation(file => { if (file === path) throw new Error('EIO'); });
+    let fault = unknown(abs);
+    await refuses();
     fault.mockRestore();
-    expect(readFileSync(abs, 'utf8')).toBe(line(0));
+    await put(0, other, { reset: true, final: false });
+    fault = unknown(`${abs}.incoming`);
+    await refuses();
+    fault.mockRestore();
+    fault = vi.spyOn(disk, 'fstat').mockImplementation(() => { throw new Error('EIO'); }) as never;
+    expect(await put(old.length, line(1), { prefix: sha(other) })).toBe('500');
+    fault.mockRestore();
+    expect([readFileSync(abs, 'utf8'), readFileSync(`${abs}.incoming`, 'utf8')]).toEqual([old, other]);
+  });
+
+  it('writes nothing when the file changed during the comparison', async () => {
+    const changed: Array<[(abs: string) => void, string]> = [[abs => appendFileSync(abs, 'Y'), 'aaaY'], [abs => truncateSync(abs, 1), 'a']];
+    for (const [change, left] of changed) {
+      const { abs, put } = satellite();
+      mkdirSync(join(abs, '..'), { recursive: true });
+      writeFileSync(abs, 'aaa');
+      afterRead.run = () => change(abs);
+      try { expect(await put(3, 'X', { prefix: sha('aaa') })).toBe('409'); } finally { afterRead.run = () => {}; }
+      expect(readFileSync(abs, 'utf8')).toBe(left);
+    }
+  });
+
+  it('answers a manifest also when it cannot learn the state of one of the files', async () => {
+    const [bad, good] = [satellite(), satellite()];
+    for (const s of [bad, good]) await s.put(0, s.line(0));
+    const fault = vi.spyOn(disk, 'stat').mockImplementation(file => { if (file === `${bad.abs}.incoming`) throw new Error('EIO'); });
+    const files = [bad, good].map(s => ({ path: s.rel, size: 1000, mtime: 1 }));
+    const r = await req(`http://127.0.0.1:${h.port}`, {
+      method: 'POST', path: '/v1/push/manifest', headers: authHeaders(token, { 'content-type': 'application/json' }),
+      body: JSON.stringify({ vendor: 'claude', full: false, files }),
+    });
+    fault.mockRestore();
+    expect(r.json().files).toEqual([{ path: bad.rel, offset: 0 }, { path: good.rel, offset: good.line(0).length }]);
   });
 });

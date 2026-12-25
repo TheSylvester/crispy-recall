@@ -302,9 +302,12 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
         hubLog(`path-rejected host=${host} endpoint=manifest reason=${resolved.reason}`);
         return sendJson(res, 400, { error: `path rejected: ${resolved.reason}` });
       }
-      const target = appendTarget(resolved.abs);
+      let target = resolved.abs;
       let offset = 0;
-      try { offset = statSync(target).size; } catch { offset = 0; }
+      try {
+        target = appendTarget(resolved.abs);
+        offset = statSync(target).size;
+      } catch { /* no mirror yet; when the disk cannot tell, the append of this file fails alone */ }
       if (target !== resolved.abs && offset >= e['size']) {
         // All bytes came, but the file did not take the mirror's place.
         out.push({ path: e['path'], offset: 0, reset: true as const });
