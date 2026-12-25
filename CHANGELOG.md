@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.5 — 2026-12-25
+
+- `--all` searches are faster: the semantic scan reads only vectors and looks up
+  a message only when it can enter the result. Results are unchanged.
+- Searches no longer read the whole index to count messages or to look for
+  vectors of an older version.
+- On Linux the embedding model starts with the context its texts need, which
+  takes about half the time and far less memory for a search.
+- Error messages of the embedding process no longer hold the texts it was given.
+
 ## 0.5.4 — 2026-12-25
 
 - A search no longer waits for another writer when it opens the index. Before,
