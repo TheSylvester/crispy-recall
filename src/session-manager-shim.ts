@@ -14,8 +14,8 @@
  * @module session-manager-shim
  */
 
-import { globSync } from 'glob';
-import { sessionIdFromPath, vendorPattern, type TranscriptVendor } from './recall/transcript-layout.js';
+import { transcriptFiles } from './recall/transcript-files.js';
+import { sessionIdFromPath, type TranscriptVendor } from './recall/transcript-layout.js';
 import { transcriptRoots } from './recall/transcript-roots.js';
 import { mirrorRoots } from './hub/mirror.js';
 import type { TranscriptEntry } from './transcript.js';
@@ -56,7 +56,7 @@ export function listAllSessions(opts?: { vendors?: TranscriptVendor[] }): ShimSe
   for (const root of [...transcriptRoots(), ...mirrorRoots()]) {
     const { vendor } = root;
     if (opts?.vendors && !opts.vendors.includes(vendor)) continue;
-    for (const path of globSync(vendorPattern(root), { nodir: true })) {
+    for (const path of transcriptFiles(root)) {
       out.push({ sessionId: sessionIdFromPath(path, vendor), path, isSidechain: false, vendor });
     }
   }

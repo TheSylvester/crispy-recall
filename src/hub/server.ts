@@ -114,6 +114,8 @@ export interface HubServerOptions {
   runIngest?: (job: PushIngestJob, deps: PushIngestDeps) => Promise<PushIngestOutcome>;
   /** Test seam: replaces the detached embed-pending spawn. */
   spawnEmbed?: (canonicalId?: string) => void;
+  /** embed-pending interval; null disables it (tests). */
+  embedTickMs?: number | null;
   /** Install SIGINT/SIGTERM/SIGUSR1 handlers (the CLI does; tests do not). */
   installSignalHandlers?: boolean;
   /** `process.exit(0)` after a signal-driven shutdown (the CLI does). */
@@ -131,6 +133,13 @@ export interface HubServerOptions {
  * is unaffected.
  */
 export const HUB_REQUEST_TIMEOUT_MS = 300_000;
+/**
+ * How often the daemon starts embed-pending by itself. That run scans this
+ * machine's own transcripts, which a satellite's query does not (`--no-catchup`),
+ * and takes messages nobody came for: a Stop hook that died before it started
+ * its child, a sweep that ingested. Nothing else runs while no turn ends.
+ */
+const EMBED_TICK_MS = 30_000;
 
 export interface HubHandle {
   server: Server;
@@ -489,6 +498,7 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
   // ---- lifecycle ---------------------------------------------------------------
 
   let sweepTimer: NodeJS.Timeout | null = null;
+  let embedTimer: NodeJS.Timeout | null = null;
   let stopping = false;
 
   function enqueueSweep(reason: string): Promise<ScanResult> {
@@ -502,10 +512,6 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
           hubLog(`sweep-failed reason=${reason} err=${(e as Error).message}`);
           resolve({ scanned: 0, unchanged: 0, ingested: 0, refused: 0, failed: 1 });
         }
-        // For what this sweep ingested, and for messages nobody came for: a
-        // Stop hook that died before it started its child, or the last turn of
-        // the day behind a taken lock. The sweep is the only timer there is.
-        try { spawnEmbed(); } catch { /* best-effort */ }
       });
     });
   }
@@ -514,6 +520,7 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
     if (stopping) return;
     stopping = true;
     if (sweepTimer) { clearInterval(sweepTimer); sweepTimer = null; }
+    if (embedTimer) { clearInterval(embedTimer); embedTimer = null; }
     await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); });
     await queue.idle(10_000);
     try { closeDb(); } catch { /* ignore */ }
@@ -549,6 +556,11 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
   if (interval !== null && interval > 0) {
     sweepTimer = setInterval(() => { void enqueueSweep('timer'); }, interval);
     sweepTimer.unref();
+  }
+  const embedTick = opts.embedTickMs === undefined ? EMBED_TICK_MS : opts.embedTickMs;
+  if (embedTick !== null) {
+    embedTimer = setInterval(() => { try { spawnEmbed(); } catch { /* best-effort */ } }, embedTick);
+    embedTimer.unref();
   }
 
   return {

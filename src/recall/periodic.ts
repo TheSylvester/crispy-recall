@@ -10,12 +10,16 @@ import type { RecallDb } from '../db.js';
 
 const metaKey = (job: string): string => `last_run:${job}`;
 
-/** True when `job` never ran, or last ran `everyMs` or more ago. */
-export function isDue(d: RecallDb, job: string, everyMs: number): boolean {
+/** Milliseconds until `job` is due again; 0 when it is due, or never ran. */
+export function msUntilDue(d: RecallDb, job: string, everyMs: number): number {
   const row = d.get('SELECT value FROM schema_meta WHERE key = ?', [metaKey(job)]) as { value: string } | undefined;
   const age = Date.now() - Number(row?.value ?? NaN);
   // A time in the future (the clock was set back) must not switch the job off.
-  return !(age >= 0 && age < everyMs);
+  return age >= 0 && age < everyMs ? everyMs - age : 0;
+}
+
+export function isDue(d: RecallDb, job: string, everyMs: number): boolean {
+  return msUntilDue(d, job, everyMs) === 0;
 }
 
 /** Record that `job` finished now. */

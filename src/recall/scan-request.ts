@@ -1,6 +1,6 @@
 /**
  * Scan request — a Stop hook that could not ingest its turn asks for a
- * transcript scan at once, instead of at the next due time.
+ * transcript scan at once, instead of when the next one is due.
  *
  * It is a file and not a database row, because such a hook most often failed on
  * a busy database. It is not an argument to the hook's child either: that child
@@ -28,7 +28,7 @@ export function scanRequested(): boolean {
   return existsSync(requestPath());
 }
 
-/** Consume the request BEFORE the scan: one that arrives during it stays. */
-export function takeScanRequest(): boolean {
-  try { unlinkSync(requestPath()); return true; } catch { return false; }
+/** Call it BEFORE the scan, so that a request that arrives during it stays. */
+export function takeScanRequest(): void {
+  try { unlinkSync(requestPath()); } catch { /* none */ }
 }

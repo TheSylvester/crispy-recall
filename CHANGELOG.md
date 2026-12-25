@@ -8,8 +8,11 @@
   and 5 MB, so the embedder ends while agents keep working. An index from an
   older version fills its queue by itself, in the background, on the first
   run. A full search stays as a daily check.
-- The background scan for turns that a Stop hook missed runs at most every
-  five minutes.
+- The background scan for text that no Stop hook has brought, such as turns
+  that still run, comes about every 20 seconds while turns end, and at least
+  every 30 seconds on a hub. A Stop hook that failed gets a scan at once.
+- A message that is replaced while its vector is computed gets a vector of its
+  new text.
 
 ## 0.5.2 — 2026-12-24
 

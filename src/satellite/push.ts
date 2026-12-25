@@ -36,13 +36,13 @@
  * @module satellite/push
  */
 
-import { layouts, vendorPattern, type TranscriptRoot } from '../recall/transcript-layout.js';
+import { transcriptFiles } from '../recall/transcript-files.js';
+import { layouts, type TranscriptRoot } from '../recall/transcript-layout.js';
 import {
   appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync,
   statSync, unlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import { glob } from 'glob';
 import { logsDir, runDir } from '../paths.js';
 import { rootedTranscript, transcriptRoots } from '../recall/transcript-roots.js';
 import { deriveProjectKey } from '../recall/project-key.js';
@@ -450,7 +450,7 @@ async function enumerateFiles(vr: VendorRoot, opts: { full?: boolean; named?: st
   if (named && underRoot(vr.root, named)) consider(named, true);
   if (!opts.namedOnly) {
     try {
-      for (const file of await glob(vendorPattern(vr), { nodir: true })) consider(file, false);
+      for (const file of transcriptFiles(vr)) consider(file, false);
     } catch { return { files, incomplete: true }; }
   }
   return { files, incomplete: false };

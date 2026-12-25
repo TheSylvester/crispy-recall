@@ -1,5 +1,4 @@
 import { geminiEvidence } from '../adapters/gemini/summary.js';
-import { transcriptGlob } from '../paths.js';
 
 export interface TranscriptEvidence {
   cwd?: string;
@@ -14,6 +13,7 @@ export type EvidenceQuery = (path: string, sql: string, id: string) => Record<st
 
 interface Layout {
   prefix: string;
+  /** What lies below the prefix, read by transcript-files.ts. */
   pattern: string;
   cwdInTranscript: boolean;
   canonicalRoot?: boolean;
@@ -47,11 +47,6 @@ export interface TranscriptRoot { vendor: TranscriptVendor; root: string }
 
 export function isTranscriptVendor(v: unknown): v is TranscriptVendor {
   return typeof v === 'string' && Object.hasOwn(layouts, v);
-}
-
-export function vendorPattern({ root, vendor }: TranscriptRoot): string {
-  const { prefix, pattern } = layouts[vendor];
-  return transcriptGlob(root, prefix, pattern);
 }
 
 const geminiSuffix = layouts.gemini.pattern.slice(1);

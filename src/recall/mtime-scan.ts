@@ -20,11 +20,11 @@
  */
 
 import { isUnderRemoteRoot } from './mirror-meta.js';
-import { layouts, sessionIdFromPath, vendorPattern, type TranscriptVendor, type TranscriptRoot } from './transcript-layout.js';
-import { glob } from 'glob';
+import { layouts, sessionIdFromPath, type TranscriptVendor, type TranscriptRoot } from './transcript-layout.js';
 import { statSync } from 'node:fs';
 import { getDb } from '../db.js';
 import { dbPath } from '../paths.js';
+import { transcriptFiles } from './transcript-files.js';
 import { transcriptRoots } from './transcript-roots.js';
 import { log } from '../log.js';
 import { ingestSessionMessages, queryLocalEvidence } from './message-ingest.js';
@@ -54,8 +54,8 @@ export type ScanRoot = TranscriptRoot;
 export interface MtimeScanOptions {
   vendors?: TranscriptVendor[];
   /** When given, REPLACES the home roots (and `vendors` is ignored). Each
-   *  entry's pattern is built exactly as the home roots are, so the watermark
-   *  key (the glob'd string) is byte-identical to `mirrorFilePath(...)`. */
+   *  entry is walked exactly as the home roots are, so the watermark key (the
+   *  walked path) is byte-identical to `mirrorFilePath(...)`. */
   roots?: ScanRoot[];
   /** Pre-ingest veto (the hub's cross-host collision check, spec S11). A
    *  returned string is the refusal reason: the file counts as `failed`, is
@@ -77,8 +77,7 @@ export async function mtimeScan(opts?: MtimeScanOptions): Promise<ScanResult> {
 
   for (const root of roots) {
     const { vendor } = root;
-    const files = await glob(vendorPattern(root), { nodir: true });
-    for (const file of files) {
+    for (const file of transcriptFiles(root)) {
       result.scanned++;
       let stat;
       try { stat = statSync(file); } catch { continue; }

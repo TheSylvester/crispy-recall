@@ -14,17 +14,19 @@
  * moment comes while agents keep working, and that nobody is left behind:
  *   - Each round reads only the queue. (A round that searched all messages took
  *     a minute at 1M messages, and new ones arrived in every one of them.)
- *   - The T2 scan — an mtimeScan() pass that ingests any JSONL the Stop hook
- *     missed — runs at most every five minutes, or when a hook that knows it
- *     missed its turn asks for it (recall/scan-request.ts). Runs are short now
- *     and every turn starts one; a scan in each would cost more than the
- *     embedding.
+ *   - Each run includes a T2 scan: an mtimeScan() pass that ingests what no Stop
+ *     hook has brought, above all the text of turns that still run. A scan reads
+ *     every transcript that changed from its start, so scans are at least 20
+ *     seconds apart. A run that comes sooner stays for its scan, and embeds
+ *     meanwhile what the children that saw the lock left to it. A hook that
+ *     failed to ingest its turn asks for a scan at once (recall/scan-request.ts).
  *   - After the lock is free, one more look at the queue
  *     (recall/embed-tenure.ts).
  *
  * @module cli/embed-pending
  */
 import { mkdirSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { getDb } from "../db.js";
 import { dbPath, runDir } from "../paths.js";
 import { embedSessionMessages, embedMessageBatch } from "../recall/message-ingest.js";
@@ -33,21 +35,15 @@ import { disposeEmbedder } from "../recall/embedder.js";
 import { releaseEmbedLock } from "../recall/embed-lock.js";
 import { withEmbedLock } from "../recall/embed-tenure.js";
 import { mtimeScan } from "../recall/mtime-scan.js";
-import { isDue, markRun } from "../recall/periodic.js";
+import { markRun, msUntilDue } from "../recall/periodic.js";
 import { scanRequested, takeScanRequest } from "../recall/scan-request.js";
 
 const CATCHUP_BATCH_SIZE = 80;
 const MAX_CONSECUTIVE_FAILURES = 3;
 const T2_SCAN_JOB = "t2_scan";
-const T2_SCAN_EVERY_MS = 5 * 60 * 1000;
-
-/** T2. Before the embedding, so that a missed turn is found by keyword at once. */
-async function scanTranscripts(): Promise<void> {
-  const db = getDb(dbPath());
-  if (!takeScanRequest() && !isDue(db, T2_SCAN_JOB, T2_SCAN_EVERY_MS)) return;
-  await mtimeScan();
-  markRun(db, T2_SCAN_JOB);
-}
+const T2_SCAN_EVERY_MS = 20 * 1000;
+/** How often a run that waits for its scan looks at the queue. */
+const QUEUE_LOOK_MS = 1000;
 
 /**
  * Embed what waits, newest first, until nothing does. Returns false when it
@@ -88,12 +84,21 @@ async function drain(): Promise<boolean> {
   const sessionId = process.argv[2]; // optional
   let drained = false;
   await withEmbedLock(async () => {
-    // Neither a failed scan nor a failed session may keep the queue waiting.
-    try { await scanTranscripts(); } catch { /* the marker stays due */ }
     if (sessionId) {
       try { await embedSessionMessages(sessionId); } catch { /* the drain retries it */ }
     }
     drained = await drain();
+
+    const db = getDb(dbPath());
+    let left: number;
+    while (!scanRequested() && (left = msUntilDue(db, T2_SCAN_JOB, T2_SCAN_EVERY_MS)) > 0) {
+      await delay(Math.min(left, QUEUE_LOOK_MS));
+      if (drained) drained = await drain();
+    }
+    takeScanRequest(); // before the scan: a request that arrives during it stays
+    const { ingested } = await mtimeScan();
+    markRun(db, T2_SCAN_JOB);
+    if (drained || ingested > 0) drained = await drain();
   }, () => scanRequested() || (drained && getUnembeddedMessages(1).length > 0));
 })().catch(() => {
   // A throw that escapes (e.g. a pending-migration fail-closed DB open) must

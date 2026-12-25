@@ -440,12 +440,15 @@ describe.skipIf(win32)('in-process daemon: collision through the wire increments
   }, 20_000);
 });
 
-describe.skipIf(win32)('the sweep starts the embedder', () => {
+describe.skipIf(win32)('the daemon starts the embedder by itself', () => {
   it('for messages that no push or Stop hook came for', async () => {
     const started: unknown[][] = [];
-    const h = await startHubServer({ bind: '127.0.0.1', port: 0, sweepMs: null, startupSweep: true, spawnEmbed: (...args) => { started.push(args); } });
-    try { await h.queue.idle(5_000); } finally { await h.stop(); }
-    expect(started).toEqual([[]]);
+    const h = await startHubServer({ bind: '127.0.0.1', port: 0, sweepMs: null, startupSweep: false, embedTickMs: 20, spawnEmbed: (...args) => { started.push(args); } });
+    try { await vi.waitFor(() => expect(started.length).toBeGreaterThan(1), 5_000); } finally { await h.stop(); }
+    expect(started[0]).toEqual([]);
+    const after = started.length;
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(started.length).toBe(after);
   }, 20_000);
 });
 

@@ -9,12 +9,12 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, openSync } from 'node:fs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { globSync } from 'glob';
 import { getDb } from '../db.js';
 import { readHubConfig, readSatelliteConfig, writeHubConfig } from '../installer/config.js';
 import { dbPath, logsDir, remoteRoot, runDir } from '../paths.js';
 import { getBinaryPath, getModelPath } from '../recall/embedder.js';
-import { sessionIdFromPath, vendorPattern, isTranscriptVendor, type TranscriptVendor } from '../recall/transcript-layout.js';
+import { transcriptFiles } from '../recall/transcript-files.js';
+import { sessionIdFromPath, isTranscriptVendor, type TranscriptVendor } from '../recall/transcript-layout.js';
 import { classifySession } from '../recall/session-classifier.js';
 import { defaultClaudeRoot, defaultCodexRoot, defaultGeminiRoot } from '../recall/transcript-roots.js';
 import { mirrorHostSummary, mirrorHosts, mirrorRoots } from './mirror.js';
@@ -307,7 +307,7 @@ function mirrorIndex(): Map<string, { path: string; host: string }> {
   };
   for (const { root, vendor } of mirrorRoots()) {
     const host = root.replace(/\\/g, '/').slice(remotePrefix.length).split('/')[0] ?? '';
-    for (const file of globSync(vendorPattern({ root, vendor }), { nodir: true })) {
+    for (const file of transcriptFiles({ root, vendor })) {
       const norm = file.replace(/\\/g, '/');
       const raw = sessionIdFromPath(norm, vendor);
       const value = { path: norm, host };
