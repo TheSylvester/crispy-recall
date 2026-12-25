@@ -119,29 +119,46 @@ function readQueue(limit: number): UnembeddedMessage[] {
   const exhausted = JSON.stringify(exhaustedEmbedMessageIds());
   for (;;) {
     // LEFT JOIN: a queue row whose message is gone must be seen to be dropped.
-    // The prev_text subquery fetches the immediately-preceding turn so
-    // buildEmbedText can prepend bounded context to short messages.
     const rows = db().all(
-      `SELECT q.message_id, m.session_id, m.message_text, ${NEEDS_VECTOR_SQL} AS needs_vector,
-         (SELECT p.message_text FROM messages p
-           WHERE p.session_id = m.session_id AND p.message_seq < m.message_seq AND p.retrieval_class = 'hot'
-           ORDER BY p.message_seq DESC LIMIT 1) AS prev_text
+      `SELECT q.message_id, ${NEEDS_VECTOR_SQL} AS needs_vector
        FROM embed_queue q LEFT JOIN messages m ON m.message_id = q.message_id
        WHERE q.message_id NOT IN (SELECT value FROM json_each(?))
        ORDER BY q.created_at DESC
        LIMIT ?`,
       [exhausted, limit],
-    ) as Array<{ message_id: string; session_id: string; message_text: string; needs_vector: number | null; prev_text: string | null }>;
-    const waiting = rows.filter(r => r.needs_vector);
-    if (waiting.length < rows.length) {
-      dropUnneeded(rows.filter(r => !r.needs_vector).map(r => r.message_id));
+    ) as Array<{ message_id: string; needs_vector: number | null }>;
+    if (rows.length === 0) return [];
+
+    const waiting = loadMessages(rows.filter(r => r.needs_vector).map(r => r.message_id));
+    const unneeded = rows.filter(r => !r.needs_vector).map(r => r.message_id);
+    try {
+      if (unneeded.length > 0) dropUnneeded(unneeded);
+    } catch (err) {
+      // A busy database must not cost the messages that were found. With none
+      // found, the next read would only give the same rows again.
+      if (waiting.length === 0) throw err;
     }
-    if (waiting.length > 0 || rows.length === 0) {
-      return waiting.map(({ message_id, session_id, message_text, prev_text }) => ({
-        message_id, session_id, message_text, embed_text: buildEmbedText(message_text, prev_text),
-      }));
-    }
+    if (waiting.length > 0) return waiting;
   }
+}
+
+function loadMessages(messageIds: string[]): UnembeddedMessage[] {
+  if (messageIds.length === 0) return [];
+  // The prev_text subquery fetches the immediately-preceding turn so
+  // buildEmbedText can prepend bounded context to short messages.
+  const rows = db().all(
+    `SELECT m.message_id, m.session_id, m.message_text,
+       (SELECT p.message_text FROM messages p
+         WHERE p.session_id = m.session_id AND p.message_seq < m.message_seq AND p.retrieval_class = 'hot'
+         ORDER BY p.message_seq DESC LIMIT 1) AS prev_text
+     FROM messages m
+     WHERE m.message_id IN (SELECT value FROM json_each(?))
+     ORDER BY m.created_at DESC`,
+    [JSON.stringify(messageIds)],
+  ) as Array<{ message_id: string; session_id: string; message_text: string; prev_text: string | null }>;
+  return rows.map(({ message_id, session_id, message_text, prev_text }) => ({
+    message_id, session_id, message_text, embed_text: buildEmbedText(message_text, prev_text),
+  }));
 }
 
 /** Decides again under the write lock: a preceding turn may have come since the read. */

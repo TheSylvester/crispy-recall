@@ -4,6 +4,7 @@
  * below is that former search.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -156,6 +157,18 @@ describe('the queue finds what the full search finds', () => {
     expect(queuedIds()).toEqual(['s-0']);
     resetEmbedRetries();
     expect(queuedIds()).toEqual(['s-0', 's-1']);
+  });
+
+  it('gives the messages it found when another writer blocks the clean-up', () => {
+    withoutFullCheck();
+    insertMessages([message('gone', 0, LONG), message('s', 0, LONG)]);
+    insertMessages([], asAgent('gone')); // its queue row stays until the next read
+    const other = new Database(dbPath());
+    try {
+      other.exec('BEGIN IMMEDIATE');
+      db().exec('PRAGMA busy_timeout = 20');
+      expect(queuedIds()).toEqual(['s-0']);
+    } finally { other.close(); }
   });
 
   it('without a scan of messages or vectors', () => {

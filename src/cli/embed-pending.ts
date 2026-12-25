@@ -17,7 +17,8 @@
  *   - The T2 scan — an mtimeScan() pass, still under the lock, that ingests any
  *     JSONL the Stop hook missed — runs at most every five minutes. Runs are
  *     short now and every turn starts one; a scan in each would cost more than
- *     the embedding.
+ *     the embedding. A Stop hook that knows it missed its turn asks for a scan
+ *     at once with `--scan`.
  *   - After the lock is free, one more look at the queue: a child that came
  *     while we were shutting down saw the lock, left, and relied on us.
  *
@@ -64,7 +65,7 @@ async function drain(): Promise<boolean> {
 }
 
 /** One tenure of the embed lock, which the caller holds. Returns drain()'s verdict. */
-async function runUnderLock(sessionId: string | undefined): Promise<boolean> {
+async function runUnderLock(sessionId: string | undefined, scanNow: boolean): Promise<boolean> {
   // Heartbeat: touch the lockfile mtime so a long backfill (>30 min) doesn't
   // look stale to a competing child. unref() so the interval doesn't keep
   // the process alive on its own.
@@ -82,7 +83,7 @@ async function runUnderLock(sessionId: string | undefined): Promise<boolean> {
     let drained = await drain();
 
     const db = getDb(dbPath());
-    if (isDue(db, T2_SCAN_JOB, T2_SCAN_EVERY_MS)) {
+    if (scanNow || isDue(db, T2_SCAN_JOB, T2_SCAN_EVERY_MS)) {
       const { ingested } = await mtimeScan();
       markRun(db, T2_SCAN_JOB);
       // For what the scan ingested, and what Stop hooks ingested meanwhile.
@@ -115,9 +116,12 @@ async function runUnderLock(sessionId: string | undefined): Promise<boolean> {
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
 
-  const sessionId = process.argv[2]; // optional
+  const args = process.argv.slice(2);
+  const sessionId = args.find(a => !a.startsWith("--")); // optional
+  let scanNow = args.includes("--scan");
   while (tryAcquireEmbedLock()) {
-    const drained = await runUnderLock(sessionId);
+    const drained = await runUnderLock(sessionId, scanNow);
+    scanNow = false;
     if (!drained || getUnembeddedMessages(1).length === 0) break;
   }
 })().catch(() => {

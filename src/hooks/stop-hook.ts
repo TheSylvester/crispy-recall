@@ -162,6 +162,7 @@ async function runStopHook(): Promise<void> {
   if (!target) process.exit(0);
 
   let ingestedClass: 'hot' | 'agent' | undefined;
+  let ingestFailed = false;
   let canonicalId = target.sessionId;
   // L11: latched BEFORE the satellite spawn, so a synchronous spawn throw —
   // caught by the enclosing try — cannot fall through to the hub-only
@@ -216,11 +217,13 @@ async function runStopHook(): Promise<void> {
     // ingestSessionMessages reports soft failures via { error } rather than
     // throwing — log those too, else they vanish silently.
     if (result?.error) {
+      ingestFailed = true;
       logStopHook(
         `${new Date().toISOString()} ingest-failed sid=${target.sessionId} err=${result.error}\n`,
       );
     }
   } catch (e) {
+    ingestFailed = true;
     logStopHook(
       `${new Date().toISOString()} ingest-failed sid=${target.sessionId} err=${(e as Error).message}\n`,
     );
@@ -240,7 +243,8 @@ async function runStopHook(): Promise<void> {
     // checkpoint and a re-open to every turn end.
     spawn(
       process.execPath,
-      [join(binDir(), "embed-pending.js"), canonicalId],
+      // This turn is not in the index yet: the child must look for it now.
+      [join(binDir(), "embed-pending.js"), canonicalId, ...(ingestFailed ? ["--scan"] : [])],
       {
         detached: true,
         stdio: "ignore",
