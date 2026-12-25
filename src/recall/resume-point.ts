@@ -24,20 +24,17 @@
  */
 
 import { createHash, type Hash } from 'node:crypto';
-import { statSync } from 'node:fs';
 import { adaptClaudeEntries } from '../adapters/claude/claude-entry-adapter.js';
 import { parseJsonlPart } from '../adapters/claude/jsonl-reader.js';
 import { adaptCodexJsonlRecords } from '../adapters/codex/codex-jsonl-adapter.js';
 import { parseCodexJsonlPart, type CodexJsonlEnvelope } from '../adapters/codex/codex-jsonl-reader.js';
 import type { JsonlPart } from '../adapters/jsonl-records.js';
 import type { TranscriptEntry } from '../transcript.js';
+import { FileMemory, fileStamp, MAX_AGE_MS, sameFile } from './file-memory.js';
 import type { TranscriptVendor } from './transcript-layout.js';
 
-/** Ten days of pushes from four satellites needed 500 to read almost nothing twice. */
-const MAX_POINTS = 500;
 /** Ten times as many as the longest known transcript has. */
 const MAX_CALL_IDS = 10_000;
-const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 /** Where the rows of a transcript go on. */
 export interface RowPosition {
@@ -70,38 +67,8 @@ export class ResumeRefused extends Error {
   constructor(readonly reason: string, readonly bytesRead = 0) { super(`resume point refused: ${reason}`); }
 }
 
-/**
- * Another one after every write, cut or replacement of the file, but for a
- * change of equal size a few milliseconds after the one before: the clock of the
- * file system is that coarse. The daily whole read is there for such a case.
- * Never throws: an append or a read that succeeded must not fail for its point.
- */
-function fileStamp(path: string): string | null {
-  try {
-    const st = statSync(path, { bigint: true });
-    return `${st.dev}:${st.ino}:${st.size}:${st.ctimeNs}`;
-  } catch { return null; }
-}
-
-const inode = (stamp: string): string => stamp.split(':', 2).join(':');
-
-/** The points of one daemon, by transcript path. The least recently used go first. */
-export class ResumePoints {
-  private readonly points = new Map<string, ResumePoint>();
-
-  /** Remove and return: a point is put back only after its rows are stored. */
-  take(path: string): ResumePoint | undefined {
-    const point = this.points.get(path);
-    this.points.delete(path);
-    return point;
-  }
-
-  put(path: string, point: ResumePoint): void {
-    this.points.delete(path);
-    this.points.set(path, point);
-    if (this.points.size > MAX_POINTS) this.points.delete(this.points.keys().next().value!);
-  }
-
+/** The points of one daemon. A point is put back only after its rows are stored. */
+export class ResumePoints extends FileMemory<ResumePoint> {
   /**
    * Run an append of the hub to the file at `path`. Its point stays valid when
    * nobody else has changed the file since, and the append does not fail or put
@@ -112,7 +79,7 @@ export class ResumePoints {
     const before = fileStamp(path);
     const result = write();
     const stamp = fileStamp(path);
-    if (point && stamp && point.stamp === before && inode(stamp) === inode(before)) this.put(path, { ...point, stamp });
+    if (point && stamp && point.stamp === before && sameFile(stamp, before)) this.put(path, { ...point, stamp });
     return result;
   }
 }

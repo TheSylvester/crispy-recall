@@ -32,6 +32,7 @@ import {
   appendMirrorBytes, appendTarget, resolveMirrorPath, withFileLock, writeSidecar,
   type AppendFail, type AppendOk,
 } from './mirror.js';
+import { PrefixStates } from './prefix-state.js';
 import {
   HEADER_META, HEADER_STALE, HEADER_WIRE, MAX_APPEND_BYTES, MAX_MANIFEST_BODY, MAX_MANIFEST_FILES,
   MAX_QUERY_BODY, WIRE_VERSION, decodeMeta, metaToSidecar, parseVendor,
@@ -244,6 +245,7 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
   const spawnEmbed = opts.spawnEmbed ?? defaultSpawnEmbed;
   const drainCapMs = opts.drainCapMs ?? HUB_DRAIN_CAP_MS;
   const resumePoints = new ResumePoints();
+  const prefixStates = new PrefixStates();
   const ingestDeps: PushIngestDeps = {
     resumePoints,
     spawnEmbed,
@@ -389,16 +391,17 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
         let current = -1;
         try { current = statSync(target).size; } catch { current = -1; }
         if (current === offset) {
-          const mine = hashFilePrefix(target, offset);
+          const mine = prefixStates.digest(abs, offset);
           if (mine !== meta.prefix && (mine !== null || target !== abs)) {
             return { ok: false, status: 409, size: current, prefixMismatch: true, reason: 'prefix mismatch' };
           }
         }
       }
-      const r = resumePoints.append(abs, () => appendMirrorBytes(abs, body.buf, {
+      const write = (): AppendOk | AppendFail => appendMirrorBytes(abs, body.buf, {
         offset, reset: !!meta.reset, final: !!meta.final, now: nowDate,
         beforeSwap: (newFile) => markReset(getDb(dbPath()), abs, newFile),
-      }));
+      });
+      const r = resumePoints.append(abs, () => prefixStates.append(abs, offset, body.buf, write));
       // M2: MERGE, never clobber. Chunk 2 of a session usually carries no
       // `cwd`/`key` at all (push.ts only re-peeks the head of the file), and
       // writing this append's meta verbatim would drop the key chunk 1

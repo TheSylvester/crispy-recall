@@ -15,7 +15,7 @@
  * @module hub/hash
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, type Hash } from 'node:crypto';
 import { closeSync, openSync, readSync } from 'node:fs';
 import { log } from '../log.js';
 
@@ -29,19 +29,18 @@ export const HEX64_RE = /^[0-9a-f]{64}$/;
 const CHUNK_BYTES = 256 * 1024;
 
 /**
- * sha256 of the file's bytes `[0, length)`, or null when the file holds fewer
- * than `length` bytes or cannot be read.
+ * Feed the file's bytes `[0, length)` to `hash`. False when the file holds
+ * fewer than `length` bytes or cannot be read; `hash` is then of no use.
  *
  * Never throws: a hash that cannot be taken means "do not claim anything",
- * and both callers then fall back to the size-only rules. The two null causes
- * are NOT the same, so they are not silent in the same way — a file shorter
- * than `length` is an ordinary answer, while an I/O error is a fault the
- * operator must be able to see, and gets exactly one log line.
+ * and the callers then fall back to the size-only rules. The two causes of
+ * false are NOT the same, so they are not silent in the same way — a file
+ * shorter than `length` is an ordinary answer, while an I/O error is a fault
+ * the operator must be able to see, and gets exactly one log line.
  */
-export function hashFilePrefix(file: string, length: number): string | null {
-  if (!Number.isInteger(length) || length < 0) return null;
-  const hash = createHash('sha256');
-  if (length === 0) return hash.digest('hex');
+export function feedPrefix(hash: Hash, file: string, length: number): boolean {
+  if (!Number.isInteger(length) || length < 0) return false;
+  if (length === 0) return true;
   let fd: number | undefined;
   try {
     fd = openSync(file, 'r');
@@ -51,11 +50,11 @@ export function hashFilePrefix(file: string, length: number): string | null {
       const want = Math.min(buf.length, length - done);
       const read = readSync(fd, buf, 0, want, done);
       // Shorter than `length`: an ordinary answer, not a fault — no log line.
-      if (read <= 0) return null;
+      if (read <= 0) return false;
       hash.update(buf.subarray(0, read));
       done += read;
     }
-    return hash.digest('hex');
+    return true;
   } catch (e) {
     const err = e as NodeJS.ErrnoException;
     log({
@@ -63,10 +62,16 @@ export function hashFilePrefix(file: string, length: number): string | null {
       level: 'warn',
       summary: `hash: could not read ${file}: ${err.code ?? err.message}`,
     });
-    return null;
+    return false;
   } finally {
     if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
   }
+}
+
+/** sha256 of the file's bytes `[0, length)`, or null when `feedPrefix` cannot read them. */
+export function hashFilePrefix(file: string, length: number): string | null {
+  const hash = createHash('sha256');
+  return feedPrefix(hash, file, length) ? hash.digest('hex') : null;
 }
 
 /** The head window for a file of `size` bytes: `min(size, HEAD_BYTES)`. */
