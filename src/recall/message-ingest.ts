@@ -529,8 +529,8 @@ export async function embedSessionMessages(
   const exhausted = new Set(force ? [] : exhaustedEmbedMessageIds());
   const ids = rows.filter(r => !exhausted.has(r.message_id) && r.message_text.trim()).map(r => r.message_id);
   // Cap batch size to avoid memory spikes (rest catches up on next turn)
-  const { fittingNow } = await import('./embed-memory.js');
-  const messages = await fittingNow(loadEmbedInputs(ids.slice(0, MAX_EMBED_BATCH)));
+  const { selectFitting, tokenBudget } = await import('./embed-memory.js');
+  const messages = selectFitting(loadEmbedInputs(ids.slice(0, MAX_EMBED_BATCH)), tokenBudget());
   if (messages.length === 0) return 0;
 
   // Embed (resilient: one oversized message can't fail the whole batch)

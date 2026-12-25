@@ -1412,6 +1412,7 @@ async function embedBatchInner(texts: string[]): Promise<Float32Array[]> {
         summary: `Server restart failed, falling back to one-shot: ${retryMsg}`,
       });
       serverCooldownUntil = Date.now() + SERVER_COOLDOWN_MS;
+      await killServer(); // never two models at once
       return embedViaProcess(texts, modelPath);
     }
   }

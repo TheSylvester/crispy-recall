@@ -25,8 +25,7 @@ import { mkdirSync } from "node:fs";
 import { runDir } from "../paths.js";
 import { scanIfDue, scanRequested } from "../recall/background-scan.js";
 import { embedSessionMessages, embedMessageBatch } from "../recall/message-ingest.js";
-import { getUnembeddedMessages } from "../recall/embed-queue.js";
-import { MemoryWait, fittingNow } from "../recall/embed-memory.js";
+import { MemoryWait, canEmbedNow, nextEmbedBatch } from "../recall/embed-memory.js";
 import { disposeEmbedder } from "../recall/embedder.js";
 import { releaseEmbedLock } from "../recall/embed-lock.js";
 import { withEmbedLock } from "../recall/embed-tenure.js";
@@ -37,24 +36,20 @@ const MAX_CONSECUTIVE_FAILURES = 3;
 /**
  * Embed what waits, newest first, until nothing does and no scan is due.
  * Returns false when it gave up instead: the embedder or the database keeps
- * failing, or the free memory did not come back.
+ * failing. True also when only messages wait that need more memory than is free.
  */
-async function drain(): Promise<boolean> {
+async function drain(memory: MemoryWait): Promise<boolean> {
   let consecutiveFailures = 0;
   let rounds = 0;
-  const memory = new MemoryWait();
   while (consecutiveFailures < MAX_CONSECUTIVE_FAILURES && rounds++ < 10_000) {
     let idle = false;
     let mustWait = false;
     try {
-      const batch = getUnembeddedMessages(CATCHUP_BATCH_SIZE);
-      idle = batch.length === 0;
-      const now = await fittingNow(batch);
-      mustWait = !idle && now.length === 0;
-      if (now.length > 0) {
-        consecutiveFailures = await embedMessageBatch(now) === 0 ? consecutiveFailures + 1 : 0;
-        memory.reset();
-      }
+      const next = await nextEmbedBatch(CATCHUP_BATCH_SIZE);
+      const { batch } = next;
+      mustWait = next.mustWait;
+      idle = batch.length === 0 && !mustWait;
+      if (batch.length > 0) consecutiveFailures = await embedMessageBatch(batch) === 0 ? consecutiveFailures + 1 : 0;
     } catch {
       consecutiveFailures++;
     }
@@ -63,7 +58,7 @@ async function drain(): Promise<boolean> {
     let scanned = false;
     try { scanned = await scanIfDue(); } catch { /* it pauses, then it is due again */ }
     if (idle && !scanned) return true;
-    if (mustWait && !await memory.step()) return false;
+    if (mustWait && !scanned && !await memory.step()) return true;
   }
   return false;
 }
@@ -86,12 +81,13 @@ async function drain(): Promise<boolean> {
 
   const sessionId = process.argv[2]; // optional
   let drained = false;
+  const memory = new MemoryWait();
   await withEmbedLock(async () => {
     if (sessionId) {
       try { await embedSessionMessages(sessionId); } catch { /* the drain retries it */ }
     }
-    drained = await drain();
-  }, () => scanRequested() || (drained && getUnembeddedMessages(1).length > 0));
+    drained = await drain(memory);
+  }, () => scanRequested() || (drained && canEmbedNow()));
 })().catch(() => {
   // A throw that escapes (e.g. a pending-migration fail-closed DB open) must
   // not crash a detached background child with an unhandled rejection — exit 0

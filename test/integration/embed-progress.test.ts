@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { _setTestRoot, dbPath } from '../../src/paths.js';
 import { _resetDb, getDb } from '../../src/db.js';
+import { getUnembeddedMessages } from '../../src/recall/embed-queue.js';
 import { pauseJob } from '../../src/recall/periodic.js';
 
 let home: string, restore: () => void;
@@ -55,19 +56,33 @@ describe.skipIf(process.platform === 'win32')('embed-pending progress', () => {
     expect(attended.error).toBeUndefined(); expect(attended.status, attended.stderr).toBe(0);
     expect(getDb(dbPath()).get("SELECT message_id FROM message_vectors WHERE message_id='seed'"), attended.stdout + attended.stderr).toBeTruthy();
   });
-  it.runIf(process.platform === 'linux')('lets a long text wait for memory without a failure, and embeds the short one at once', () => {
+  it.runIf(process.platform === 'linux').each([
+    ['the drain', {}],
+    ['the session of the turn', { sessionId: 'seed-session' }],
+    ['a backfill', { bundle: [join(DIST, 'recall.js'), 'backfill', '--auto-embed'] }],
+  ] as Array<[string, { sessionId?: string; bundle?: string[] }]>)('lets a long text wait for memory without a failure, and takes the short ones first: %s', (_, how) => {
     seed('long '.repeat(3000));
-    getDb(dbPath()).run("INSERT INTO messages (message_id, session_id, message_seq, message_text, created_at) VALUES ('short', 'other', 0, ?, 2)", ['short text '.repeat(8)]);
+    const add = (id: string) => getDb(dbPath()).run('INSERT INTO messages (message_id, session_id, message_seq, message_text, created_at) VALUES (?, ?, 0, ?, 0)', [id, `s-${id}`, 'short text '.repeat(8)]);
+    add('queued'); add('unqueued'); // the second as an older version left it: only the full check finds it
+    getDb(dbPath()).run("DELETE FROM embed_queue WHERE message_id = 'unqueued'");
     const low = join(home, 'low.cjs'), calls = join(home, 'calls');
     // Little memory for the first three seconds; note what each model start gets.
-    writeFileSync(low, `const os=require('node:os'),t=Date.now();os.totalmem=()=>16*1024**3;os.freemem=()=>(Date.now()-t<3000?2.2:8)*1024**3;`);
+    writeFileSync(low, "const os=require('node:os'),t=Date.now();os.totalmem=()=>16*1024**3;os.freemem=()=>(Date.now()-t<3000?2.3:8)*1024**3;");
     const note = `fs.appendFileSync(${JSON.stringify(calls)},String(process.argv.join(' ').length>5000?'long ':'short '));`;
-    const result = run(false, undefined, { preload: low, eachEmbed: note });
+    const result = run(false, how.sessionId, { preload: low, eachEmbed: note, bundle: how.bundle });
     expect(result.error).toBeUndefined(); expect(result.status, result.stderr).toBe(0);
-    expect(readFileSync(calls, 'utf8')).toBe('short long ');
-    expect(vectorIds()).toEqual(['seed', 'short']);
+    expect(readFileSync(calls, 'utf8')).toBe('short short long ');
+    expect(vectorIds()).toEqual(['queued', 'seed', 'unqueued']);
     expect(existsSync(join(home, 'logs/embed-failure.json'))).toBe(false);
+    expect(existsSync(join(home, 'run/embed.lock'))).toBe(false);
   }, 15_000); // one wait step takes five seconds
+  it('passes over long messages to the short ones behind them', () => {
+    const insert = (id: string, text: string, at: number) => getDb(dbPath()).run('INSERT INTO messages (message_id, session_id, message_seq, message_text, created_at) VALUES (?, ?, 0, ?, ?)', [id, id, text, at]);
+    for (let i = 0; i < 250; i++) insert(`long-${i}`, 'long '.repeat(500), 1000 + i);
+    insert('short', 'short text '.repeat(8), 1);
+    expect(getUnembeddedMessages(80, 1000).map(m => m.message_id)).toEqual(['short']);
+    expect(getUnembeddedMessages(80)).toHaveLength(80);
+  });
   it('embeds legacy NUL text through real argv transport and exits', () => {
     seed('\0' + 'legacy text '.repeat(6) + '\0poison');
     const result = run(false);

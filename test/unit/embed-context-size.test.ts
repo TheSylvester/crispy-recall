@@ -15,13 +15,14 @@ import { contextFor, disposeEmbedder, embedBatch, embedBatchOneShot } from '../.
 
 /** Stands in for both llama programs: notes its sizes, and answers like them. */
 const FAKE = `#!${process.execPath}
-const { appendFileSync, existsSync } = require('node:fs');
+const { appendFileSync, existsSync, readdirSync } = require('node:fs');
 const { basename, join } = require('node:path');
 const arg = (flag) => process.argv[process.argv.indexOf(flag) + 1];
 const home = join(__dirname, '..');
 appendFileSync(join(home, 'starts'), basename(__filename) + ' ' + ['-c', '-b', '-ub'].map(arg).join(' ') + '\\n');
 const vector = Array(768).fill(1);
 if (basename(__filename) === 'llama-embedding') {
+  if (existsSync(join(home, 'run')) && readdirSync(join(home, 'run')).some(f => f.endsWith('.pid'))) appendFileSync(join(home, 'starts'), 'beside a server\\n');
   if (existsSync(join(home, 'fail-always'))) { console.error('cannot load the model'); process.exit(1); }
   else if (existsSync(join(home, 'hang'))) setInterval(() => {}, 1000);
   else if (existsSync(join(home, 'fail-below')) && Number(arg('-c')) < 8192) process.exit(1);
@@ -31,6 +32,7 @@ if (basename(__filename) === 'llama-embedding') {
     let body = '';
     req.on('data', d => body += d).on('end', () => {
       if (req.url === '/health') return res.end('{}');
+      if (existsSync(join(home, 'server-fails'))) { res.statusCode = 500; return res.end(); }
       const { input } = JSON.parse(body);
       res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: vector })) }));
     });
@@ -45,7 +47,7 @@ beforeAll(() => { // one folder for all: the embedder keeps the path of its prog
   for (const name of ['llama-embedding', 'llama-server']) writeFileSync(join(home, 'bin', name), FAKE, { mode: 0o755 });
   const fd = openSync(join(home, 'models/nomic-embed-text-v1.5.Q8_0.gguf'), 'w'); ftruncateSync(fd, 101_000_000); closeSync(fd);
 });
-beforeEach(() => { system.platform = 'linux'; for (const f of ['starts', 'hang', 'fail-below', 'fail-always']) rmSync(join(home, f), { force: true }); });
+beforeEach(() => { system.platform = 'linux'; for (const f of ['starts', 'hang', 'fail-below', 'fail-always', 'server-fails']) rmSync(join(home, f), { force: true }); });
 afterEach(() => disposeEmbedder());
 afterAll(() => { restore(); rmSync(home, { recursive: true, force: true }); });
 
@@ -91,4 +93,11 @@ it.skipIf(process.platform === 'win32')('keeps the texts out of logs and errors 
 it.skipIf(process.platform === 'win32')('starts a server at the full size, for all texts that come later', async () => {
   for (const length of [10, 1000, 9000]) expect(await embedBatch(Array.from({ length: 6 }, () => 'x'.repeat(length)))).toHaveLength(6);
   expect(starts()).toEqual([same('server', 8192)]);
+});
+
+// Last: a failed server is not tried again for a minute.
+it.skipIf(process.platform === 'win32')('ends a failing server before a child takes over: never two models at once', async () => {
+  writeFileSync(join(home, 'server-fails'), '');
+  expect(await embedBatch(Array(6).fill('x'))).toHaveLength(6);
+  expect(starts()).toEqual([same('server', 8192), same('server', 8192), same('embedding', 512)]);
 });

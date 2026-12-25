@@ -56,6 +56,7 @@ const FULL_CHECK_JOB = `embed_queue_check_v${EMBED_VERSION}`;
 const FULL_CHECK_EVERY_MS = 24 * 60 * 60 * 1000;
 /** Queue rows read at once, also for a caller that wants only one message. */
 const MIN_PAGE = 100;
+const MAX_PASSED = 2000;
 /** Rows examined per statement of the full check. */
 const FULL_CHECK_CHUNK = 5_000;
 
@@ -106,29 +107,33 @@ export interface UnembeddedMessage {
  * messages never stand behind it, and "nothing waits" is never said on a queue
  * that was not checked. Throws when the database fails — an error must not look
  * like an empty queue.
+ *
+ * `maxChars` passes over longer messages (recall/embed-memory.ts), among the
+ * newest MAX_PASSED only: a wait asks again and again.
  */
-export function getUnembeddedMessages(limit: number): UnembeddedMessage[] {
-  const waiting = readQueue(limit);
+export function getUnembeddedMessages(limit: number, maxChars = Infinity): UnembeddedMessage[] {
+  const waiting = readQueue(limit, maxChars);
   if (waiting.length > 0 || !isDue(db(), FULL_CHECK_JOB, FULL_CHECK_EVERY_MS)) return waiting;
   runFullCheck();
-  return readQueue(limit);
+  return readQueue(limit, maxChars);
 }
 
-function readQueue(limit: number): UnembeddedMessage[] {
+function readQueue(limit: number, maxChars: number): UnembeddedMessage[] {
   const exhausted = JSON.stringify(exhaustedEmbedMessageIds());
   let cursor: [number, string] = [Number.MAX_SAFE_INTEGER, ''];
   let mayDrop = true;
+  let passed = 0;
   for (;;) {
     // LEFT JOIN: a queue row whose message is gone must be seen to be dropped.
     const page = db().all(
-      `SELECT q.message_id, q.created_at, ${NEEDS_VECTOR_SQL} AS needs_vector
+      `SELECT q.message_id, q.created_at, ${NEEDS_VECTOR_SQL} AS needs_vector, LENGTH(m.message_text) AS chars
        FROM embed_queue q LEFT JOIN messages m ON m.message_id = q.message_id
        WHERE (q.created_at, q.message_id) < (?, ?)
          AND q.message_id NOT IN (SELECT value FROM json_each(?))
        ORDER BY q.created_at DESC, q.message_id DESC
        LIMIT ?`,
       [...cursor, exhausted, Math.max(limit, MIN_PAGE)],
-    ) as Array<{ message_id: string; created_at: number; needs_vector: number | null }>;
+    ) as Array<{ message_id: string; created_at: number; needs_vector: number | null; chars: number | null }>;
     const last = page.at(-1);
     if (!last) return [];
     cursor = [last.created_at, last.message_id];
@@ -139,8 +144,12 @@ function readQueue(limit: number): UnembeddedMessage[] {
       // these rows, and what stays is passed over again by the next read.
       try { dropUnneeded(unneeded); } catch { mayDrop = false; }
     }
-    const waiting = loadEmbedInputs(page.filter(r => r.needs_vector).map(r => r.message_id));
+    const needed = page.filter(r => r.needs_vector);
+    const short = needed.filter(r => (r.chars ?? 0) <= maxChars);
+    const waiting = loadEmbedInputs(short.map(r => r.message_id));
     if (waiting.length > 0) return waiting.slice(0, limit);
+    passed += needed.length;
+    if (passed >= MAX_PASSED) return [];
   }
 }
 

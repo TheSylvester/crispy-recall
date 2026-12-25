@@ -2,9 +2,10 @@
  * Embed memory — on the processor alone, embed only what the free memory holds.
  *
  * Without a graphics card the model needs memory with the square of the tokens it
- * takes at once. Measured on Linux (peak of the child): 0.4 GB for 480 tokens,
- * 0.7 for 2,000, 1.5 for 4,000, 4.5 for 8,000. Two such children used up a 14 GB
- * machine, and the memory guard of the system killed processes of others.
+ * takes at once. Measured on Linux (peak of the child, and of the server for its
+ * longest text): 0.6 GB at the full context with a short text, 1.5 GB for 4,000
+ * tokens, 4.5 for 8,000. Two such children used up a 14 GB machine, and the memory
+ * guard of the system killed processes of others.
  *
  * What does not fit stays in embed_queue: it is no failure, and a later round or
  * run takes it. Other systems keep the old behaviour until it is measured there.
@@ -16,65 +17,80 @@ import { platform, totalmem } from 'node:os';
 import { log } from '../log.js';
 import { DOC_PREFIX, MAX_EMBED_CHARS } from './embed-config.js';
 import { availableMemory } from './available-memory.js';
-import type { UnembeddedMessage } from './embed-queue.js';
+import { getUnembeddedMessages, type UnembeddedMessage } from './embed-queue.js';
 import { MAX_CONTEXT, disposeEmbedder, maxTokens, usesGpu } from './embedder.js';
 
 const GB = 1024 ** 3;
-const MODEL_BYTES = 0.45 * GB;
-const BYTES_PER_SQUARE_TOKEN = 68;
+/** The model with the buffers of the full context: the server always has them. */
+const MODEL_BYTES = 0.65 * GB;
+const BYTES_PER_SQUARE_TOKEN = 62;
 /** Stays free for everybody else. */
 const RESERVE_BYTES = 1.5 * GB;
-/** A machine this small never has the reserve for a long text: no guard, or that text would wait for good. */
-const MAX_SHARE_OF_MACHINE = 0.75;
+/** Never ask for more of the machine than this: a small one must reach it when it is idle. */
+const MAX_SHARE_OF_MACHINE = 0.6;
 
 /** Free memory that must be there before `tokens` are embedded at once. */
 export function memoryFor(tokens: number): number {
-  return RESERVE_BYTES + MODEL_BYTES + BYTES_PER_SQUARE_TOKEN * Math.min(tokens, MAX_CONTEXT) ** 2;
+  const need = RESERVE_BYTES + MODEL_BYTES + BYTES_PER_SQUARE_TOKEN * Math.min(tokens, MAX_CONTEXT) ** 2;
+  return Math.min(need, MAX_SHARE_OF_MACHINE * totalmem());
 }
 
-const guarded = () => platform() === 'linux' && !usesGpu() && memoryFor(MAX_CONTEXT) <= MAX_SHARE_OF_MACHINE * totalmem();
+/** How many tokens may be embedded at once now. */
+export function tokenBudget(): number {
+  if (platform() !== 'linux' || usesGpu()) return Infinity;
+  const free = availableMemory();
+  if (memoryFor(MAX_CONTEXT) <= free) return Infinity;
+  return Math.floor(Math.sqrt(Math.max(0, free - RESERVE_BYTES - MODEL_BYTES) / BYTES_PER_SQUARE_TOKEN));
+}
+
 const tokensOf = (m: UnembeddedMessage) => maxTokens(DOC_PREFIX + m.embed_text.trim().slice(0, MAX_EMBED_CHARS));
 
-/** The messages, in their order, that fit into `free` bytes together: a one-shot child takes them all at once. */
-export function selectFitting(messages: UnembeddedMessage[], free: number): UnembeddedMessage[] {
-  let tokens = 0;
+/** The messages, in their order, that fit together: a one-shot child takes them all at once. */
+export function selectFitting(messages: UnembeddedMessage[], budget: number): UnembeddedMessage[] {
+  let left = budget;
   return messages.filter((m) => {
-    const sum = tokens + tokensOf(m);
-    if (memoryFor(sum) > free) return false;
-    tokens = sum;
+    const tokens = tokensOf(m);
+    if (tokens > left) return false;
+    left -= tokens;
     return true;
   });
 }
 
-/** Those of `messages` that may be embedded now; none when even the shortest must wait. */
-export async function fittingNow(messages: UnembeddedMessage[]): Promise<UnembeddedMessage[]> {
-  if (messages.length === 0 || !guarded()) return messages;
-  let now = selectFitting(messages, availableMemory());
-  if (now.length < messages.length) {
-    // An idle server keeps the memory of the longest text it had.
-    await disposeEmbedder();
-    now = selectFitting(messages, availableMemory());
-  }
-  if (now.length === 0) {
-    log({ source: 'recall:embed', level: 'info', summary: `${messages.length} messages wait for memory: ${(availableMemory() / GB).toFixed(1)} GB free` });
-  }
-  return now;
+function readFitting(limit: number): UnembeddedMessage[] {
+  const budget = tokenBudget();
+  return selectFitting(getUnembeddedMessages(limit, budget - maxTokens(DOC_PREFIX)), budget);
+}
+
+/** True when something waits that may be embedded now. */
+export const canEmbedNow = (): boolean => readFitting(80).length > 0;
+
+/**
+ * The next messages that may be embedded now. `mustWait` says that there are
+ * others, and that the memory does not hold any of them.
+ */
+export async function nextEmbedBatch(limit: number): Promise<{ batch: UnembeddedMessage[]; mustWait: boolean }> {
+  let batch = readFitting(limit);
+  if (batch.length > 0 || getUnembeddedMessages(1).length === 0) return { batch, mustWait: false };
+  // An idle server keeps the memory of the longest text it had.
+  await disposeEmbedder();
+  batch = readFitting(limit);
+  return { batch, mustWait: batch.length === 0 };
 }
 
 const WAIT_STEP_MS = 5_000;
 const WAIT_LIMIT_MS = 10 * 60_000;
 
-/** Bounds the wait of one run. The messages stay in the queue for the next one. */
+/** All waits of one run together. Then the lock goes, and the messages stay in the queue. */
 export class MemoryWait {
-  private since: number | null = null;
-
-  /** Call it when messages were embedded. */
-  reset(): void { this.since = null; }
+  private waitedMs = 0;
 
   /** Waits a step. False when the run has waited long enough. */
   async step(): Promise<boolean> {
-    this.since ??= Date.now();
-    if (Date.now() - this.since >= WAIT_LIMIT_MS) return false;
+    if (this.waitedMs >= WAIT_LIMIT_MS) {
+      log({ source: 'recall:embed', level: 'info', summary: `Long messages stay in the queue: ${(availableMemory() / GB).toFixed(1)} GB free is too little without a graphics card` });
+      return false;
+    }
+    this.waitedMs += WAIT_STEP_MS;
     await new Promise(r => setTimeout(r, WAIT_STEP_MS));
     return true;
   }

@@ -35,7 +35,7 @@ import {
   getEmbeddingGapStats,
 } from './message-store.js';
 import { getUnembeddedMessages } from './embed-queue.js';
-import { MemoryWait, fittingNow } from './embed-memory.js';
+import { MemoryWait, canEmbedNow, nextEmbedBatch } from './embed-memory.js';
 import { ingestSessionMessages, embedMessageBatch } from './message-ingest.js';
 import { ensureModel, ensureBinary } from './embedder.js';
 import { withEmbedLock } from './embed-tenure.js';
@@ -186,15 +186,16 @@ function memoryPressure(): boolean {
  */
 export async function runEmbeddingBackfill(): Promise<void> {
   let drained = false;
+  const memory = new MemoryWait();
   const held = await withEmbedLock(
-    async () => { drained = await backfillUnderLock(); },
-    () => drained && getUnembeddedMessages(1).length > 0,
+    async () => { drained = await backfillUnderLock(memory); },
+    () => drained && canEmbedNow(),
   );
   if (!held) writeStatus({ phase: 'embedding', note: 'another embed process holds the lock — yielding' });
 }
 
-/** Returns true when nothing waits any more, false when it stopped before that. */
-async function backfillUnderLock(): Promise<boolean> {
+/** Returns true when nothing waits any more, or only for memory; false when it stopped before that. */
+async function backfillUnderLock(memory: MemoryWait): Promise<boolean> {
   // Attended/installer backfill retries failed content only after owning the
   // lock; automatic Stop/T2 drains retain their durable cooldown.
   resetEmbedRetries();
@@ -237,18 +238,14 @@ async function backfillUnderLock(): Promise<boolean> {
 
   let rounds = 0;
   let waitedForMemory = false;
-  const memory = new MemoryWait();
   while (!cancelRequested && !memoryPressure() && rounds++ < 10_000) {
     // Fetch 2 batches worth of messages, split into concurrent work
-    const waiting = getUnembeddedMessages(CATCHUP_BATCH_SIZE * 2);
-    if (waiting.length === 0) { drained = true; break; }
-    const allMessages = await fittingNow(waiting);
-    if (allMessages.length === 0) {
+    const { batch: allMessages, mustWait } = await nextEmbedBatch(CATCHUP_BATCH_SIZE * 2);
+    if (mustWait) {
       if (await memory.step()) continue;
       waitedForMemory = true;
-      break;
     }
-    memory.reset();
+    if (allMessages.length === 0) { drained = true; break; }
 
     // Split into up to 2 batches for concurrent processing
     const batches: Array<typeof allMessages> = [];
