@@ -382,11 +382,6 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
       // already agree — a size disagreement is the existing 409 `{size}`
       // recovery, and the satellite re-offers the file with a new offset.
       const target = appendTarget(abs);
-      if (target !== abs && offset > 0 && meta.final && meta.prefix === undefined) {
-        // The file may have been rewritten again since its first part came. The
-        // satellite answers a size conflict with this part and a proof of all before.
-        return { ok: false, status: 409, size: statSync(target).size, reason: 'prefix required' };
-      }
       if (meta.prefix !== undefined && !meta.reset && offset > 0) {
         let current = -1;
         try { current = statSync(target).size; } catch { current = -1; }
@@ -399,7 +394,7 @@ export async function startHubServer(opts: HubServerOptions): Promise<HubHandle>
       }
       const r = appendMirrorBytes(abs, body.buf, {
         offset, reset: !!meta.reset, final: !!meta.final, now: nowDate,
-        beforeSwap: (newFile, oldCopy) => markReset(getDb(dbPath()), abs, newFile, oldCopy),
+        beforeSwap: (newFile) => markReset(getDb(dbPath()), abs, newFile),
       });
       // M2: MERGE, never clobber. Chunk 2 of a session usually carries no
       // `cwd`/`key` at all (push.ts only re-peeks the head of the file), and

@@ -99,8 +99,7 @@ function ensureDir() {
  * deleted inside the SAME transaction as the insert, so a force re-ingest can
  * never leave the session transiently empty in the index on a crash/rollback.
  *
- * After a mirror reset the rows that the old copies of the file gave are deleted
- * the same way. Rows that only another file gave stay.
+ * After a mirror reset the rows are replaced the same way.
  *
  * `opts.provenance` / `opts.aliases` persist the session's classification in
  * the SAME transaction. When provenance reclassifies an already-ingested
@@ -112,11 +111,12 @@ export function insertMessages(
   messages: MessageRecord[],
   opts?: {
     replaceSessionId?: string;
-    /** The stored text of a message is corrected when the source has another. */
+    /** The stored text of a message is corrected when the source has another.
+     *  Not where an id is only a position: a transcript that lost its beginning
+     *  would put its texts under the ids of other messages. */
     correct?: boolean;
-    /** The mirror that was read, and after a reset the ids that its old copies
-     *  gave: those rows go (mirror-reset.ts). */
-    mirror?: MirrorRead & { oldIds: string[] };
+    /** The mirror that was read, for a pending reset (mirror-reset.ts). */
+    mirror?: MirrorRead;
     provenance?: SessionProvenanceRecord;
     aliases?: SessionAliasRecord[];
     /**
@@ -151,21 +151,19 @@ export function insertMessages(
     const mirror = opts?.mirror;
     const sessionId = opts?.provenance?.sessionId;
     if (mirror && sessionId) assertSameMachine(d, sessionId, mirror.path);
-    const reset = mirror ? takeReset(d, mirror) : false;
-    const deleteRows = (where: string, params: unknown[]) => {
+    const reset = mirror && sessionId ? takeReset(d, mirror) : false;
+    const replaced = opts?.replaceSessionId ?? (reset ? sessionId : undefined);
+    if (replaced) {
       // Delete vectors explicitly (belt-and-suspenders with the CASCADE), then
       // messages — the messages_fts delete trigger fires automatically.
-      d.run(`DELETE FROM message_vectors WHERE message_id IN (SELECT message_id FROM messages WHERE ${where})`, params);
-      d.run(`DELETE FROM messages WHERE ${where}`, params);
-    };
-    if (opts?.replaceSessionId) deleteRows('session_id = ?', [opts.replaceSessionId]);
-    else if (reset && sessionId) {
-      deleteRows('session_id = ? AND message_id IN (SELECT value FROM json_each(?))',
-        [sessionId, JSON.stringify(mirror!.oldIds.flatMap(id => [id, `session:${sessionId}:${id}`]))]);
-      // Another file of the session may have given some of them too: read it again.
+      d.run('DELETE FROM message_vectors WHERE message_id IN (SELECT message_id FROM messages WHERE session_id = ?)', [replaced]);
+      d.run('DELETE FROM messages WHERE session_id = ?', [replaced]);
+    }
+    if (reset) {
+      // Some of these rows may have come from another file of the session: read it again.
       d.run(`DELETE FROM ingest_watermark WHERE transcript_path LIKE '%' || ? || '.jsonl' AND transcript_path != ?`, [sessionId, mirror!.path]);
     }
-    const correct = opts?.correct || reset;
+    const correct = opts?.correct && !(opts.provenance && layouts[opts.provenance.vendor].positionalIds);
     const seen = new Set<string>();
     const stmt = d.prepare(
       `INSERT OR IGNORE INTO messages
@@ -208,7 +206,6 @@ export function insertMessages(
       const existing = d.get('SELECT message_seq FROM messages WHERE message_id = ? AND session_id = ?', [id, m.session_id]) as { message_seq: number } | undefined;
       // The first of two entries with one id counts, as for an insert.
       const corrects = correct && existing !== undefined && !seen.has(id)
-        && !(partialSessions.has(m.session_id) && opts?.provenance && layouts[opts.provenance.vendor].positionalIds)
         && d.get('SELECT 1 FROM messages WHERE message_id = ? AND message_text != ?', [id, m.message_text]) !== undefined;
       seen.add(id);
       let sequence = m.message_seq;

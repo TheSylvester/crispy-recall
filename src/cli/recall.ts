@@ -388,7 +388,7 @@ REPAIR FLAGS (with 'recall repair')
   --fts            Rebuild the FTS5 index from the filtered view
   --vectors        Drop all embeddings; the next sweep re-embeds them
   --full           Read every transcript on disk again: add missing messages and
-                   correct those whose text differs. Deletes nothing
+                   correct those whose text differs (not Codex). Deletes nothing
   --messages      Re-read indexed transcripts to repair order, fork history and missed tails.
   --rekey-codex    Run the one-time Codex message-id migration (full UUIDs).
                    Re-ingests the affected sessions, which drops their

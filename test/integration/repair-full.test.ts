@@ -174,14 +174,16 @@ describe('repair', () => {
     const dir = join(recallHome, 'codex-empty', 'sessions', '2026', '01', '01');
     const file = join(dir, `rollout-2026-01-01T00-00-00-${sid}.jsonl`);
     const line = (type: string, payload: object) => JSON.stringify({ timestamp: '2026-01-01T00:00:00.000Z', type, payload });
+    // An entry that is not indexed, but has a place too: the shorter file seems complete.
+    const context = line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>x</environment_context>' }] });
     const meta = line('session_meta', { id: sid, cwd: '/tmp' });
     const turns = ['one', 'two', 'three'].map((text) => line('response_item', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }));
     mkdirSync(dir, { recursive: true });
-    writeFileSync(file, [meta, ...turns].join('\n') + '\n');
+    writeFileSync(file, [meta, ...turns, context].join('\n') + '\n');
     await mtimeScan();
     const texts = () => getDb(dbPath()).all('SELECT message_text FROM messages WHERE session_id = ? ORDER BY message_seq', [sid]).map((r) => r['message_text']);
     expect(texts()).toEqual(['one', 'two', 'three']);
-    writeFileSync(file, [meta, ...turns.slice(1)].join('\n') + '\n');
+    writeFileSync(file, [meta, ...turns.slice(1), context].join('\n') + '\n');
     await repairFull({ yes: true });
     expect(texts()).toEqual(['one', 'two', 'three']);
     rmSync(file);

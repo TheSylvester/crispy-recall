@@ -37,7 +37,7 @@ import {
   hasSessionMessages,
   insertMessageVectors,
 } from './message-store.js';
-import { fileIdentity, pendingReset, readsNewFile, type MirrorRead } from './mirror-reset.js';
+import { readMirror, readsNewFile } from './mirror-reset.js';
 import type {
   MessageRecord, MessageVectorRecord, SessionAliasRecord, SessionProvenanceRecord,
 } from './message-store.js';
@@ -83,7 +83,7 @@ export interface IngestOptions {
    *  `null` stores NULL explicitly. */
   projectKey?: string | null;
   force?: boolean;
-  /** Full repair: also correct stored messages whose text differs. */
+  /** Full repair: also correct stored messages whose text differs (insertMessages). */
   correct?: boolean;
   verbose?: boolean;
   /** Hook-supplied classification evidence (Stop/SubagentStop payload). */
@@ -194,19 +194,6 @@ export function queryLocalEvidence(path: string, sql: string, id: string) {
   } finally { db.close(); }
 }
 
-/** After a reset: every message id that the old copies of the mirror gave. */
-function idsOfOldCopies(mirror: MirrorRead, vendor: TranscriptVendor, canonicalId: string): string[] {
-  if (!readsNewFile(mirror)) return [];
-  return mirror.reset!.old.flatMap((copy) => {
-    try {
-      return loadTranscriptEntries(copy, vendor, canonicalId).flatMap(e => e.uuid ? [e.uuid] : []);
-    } catch (err) {
-      log({ source: 'recall:ingest', level: 'warn', summary: `Old copy of a rewritten transcript cannot be read, its messages stay: ${copy}: ${(err as Error).message}` });
-      return [];
-    }
-  });
-}
-
 function loadFailure(sessionId: string, err: unknown): IngestResult {
   return { sessionId, chunksCreated: 0, skipped: false, error: `Failed to load session: ${err instanceof Error ? err.message : String(err)}` };
 }
@@ -240,9 +227,7 @@ export async function ingestSessionMessages(
   const layout = layouts[vendor];
   const mirrored = isUnderRemoteRoot(transcriptPath);
   // Before the transcript is read: a reset may put another file in its place.
-  const mirror = mirrored
-    ? { path: transcriptPath, identity: fileIdentity(transcriptPath), reset: pendingReset(getDb(dbPath()), transcriptPath) }
-    : undefined;
+  const mirror = mirrored ? readMirror(getDb(dbPath()), transcriptPath) : undefined;
   const sidecar = mirrored ? readMirrorMeta(transcriptPath) : null;
   const hook = options?.hook ?? sidecar?.hook;
   // Mirrors carry their own evidence. Never consult a hub-local summary.
@@ -291,7 +276,7 @@ export async function ingestSessionMessages(
     const nothing = { sessionId: canonicalId, chunksCreated: 0, retrievalClass };
     if (!options?.force && !(mirror && readsNewFile(mirror))) return { ...nothing, skipped: true };
     try {
-      insertMessages([], { ...(options?.force ? { replaceSessionId: canonicalId } : {}), ...(mirror ? { mirror: { ...mirror, oldIds: idsOfOldCopies(mirror, vendor, canonicalId) } } : {}), provenance, aliases });
+      insertMessages([], { ...(options?.force ? { replaceSessionId: canonicalId } : {}), mirror, provenance, aliases });
       return { ...nothing, skipped: true };
     } catch (err) {
       return { ...nothing, skipped: false, error: `DB insert failed: ${err instanceof Error ? err.message : String(err)}` };
@@ -403,7 +388,7 @@ export async function ingestSessionMessages(
       sourceMessageIds: topLevel.flatMap(e => e.uuid ? [e.uuid] : []),
       ...(options?.force ? { replaceSessionId: canonicalId } : {}),
       ...(options?.correct ? { correct: true } : {}),
-      ...(mirror ? { mirror: { ...mirror, oldIds: idsOfOldCopies(mirror, vendor, canonicalId) } } : {}),
+      mirror,
       provenance,
       aliases,
       // Same identity this chunk's own rows get; back-fills the session's

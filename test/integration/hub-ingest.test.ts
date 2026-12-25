@@ -40,7 +40,7 @@ import {
 } from '../../src/installer/doctor.js';
 import { writeHubConfig } from '../../src/installer/config.js';
 import { clearProjectKeyCache } from '../../src/recall/project-key.js';
-import { fileIdentity, incomingPath, markReset, pendingReset } from '../../src/recall/mirror-reset.js';
+import { incomingPath, markReset, pendingResets, readMirror } from '../../src/recall/mirror-reset.js';
 import { repairMessages } from '../../src/recall/repair-messages.js';
 import { appendPath, authHeaders, claudeEntry, codexRollout, metaHeader, req } from './helpers/hub-harness.js';
 
@@ -269,7 +269,7 @@ describe.skipIf(win32)('runPushIngest (§2.4)', () => {
     // The satellite pushes a DIFFERENT transcript with the same id.
     const rel = `projects/-sat-proj/${sid}.jsonl`;
     const job = stageMirror('sat1', rel, claudeEntry(sid, 0, 'satellite imposter turn, long enough to clear the fifty character floor', { uuid: `${sid}-other-0` }), { cwd: '/sat/proj', key: 'path:/sat/proj' });
-    markReset(db, job.abs, job.abs, null); // even a reset must never delete the hub's rows
+    markReset(db, job.abs, job.abs); // even a reset must never delete the hub's rows
     const d = deps();
     expect(await runPushIngest(job, d)).toBe('refused');
     const after = JSON.stringify({
@@ -457,8 +457,7 @@ describe.skipIf(win32)('in-process daemon: a rewritten transcript in several req
       expect(await manifest(rewritten.length)).toEqual({ path: rel, offset: cut });
       expect(await manifest(cut)).toEqual({ path: rel, offset: 0, reset: true });
       await put(cut + 1, 'x', { final: true }, 409);
-      // The last part needs the proof that nobody rewrote the file again since the first.
-      await put(cut, rewritten.slice(cut), { final: true }, 409);
+      // A later run proves the part that is there: nobody rewrote the file again since.
       await put(cut, rewritten.slice(cut), { final: true, prefix: 'f'.repeat(64) }, 409);
       expect(texts()).toEqual(versions('version 1'));
       await put(cut, rewritten.slice(cut), { final: true, prefix: createHash('sha256').update(rewritten.slice(0, cut)).digest('hex') });
@@ -485,11 +484,11 @@ describe.skipIf(win32)('a pending reset', () => {
   };
   const swap = (abs: string, body: string) => {
     const r = appendMirrorBytes(abs, Buffer.from(body), {
-      offset: 0, reset: true, final: true, now: new Date(), beforeSwap: (file, old) => markReset(getDb(dbPath()), abs, file, old),
+      offset: 0, reset: true, final: true, now: new Date(), beforeSwap: (file) => markReset(getDb(dbPath()), abs, file),
     });
     expect(r.ok).toBe(true);
   };
-  const read = (path: string) => ({ path, identity: fileIdentity(path), reset: pendingReset(getDb(dbPath()), path), oldIds: [] });
+  const read = (path: string) => readMirror(getDb(dbPath()), path);
   const provenance = (sid: string, path: string) => ({ sessionId: sid, vendor: 'claude' as const, kind: 'root' as const, parentSessionId: null, agentDepth: null, agentMeta: null, transcriptPath: path });
 
   it('outlives a restart: the next sweep replaces the rows, also when size and time look unchanged', async () => {
@@ -502,20 +501,32 @@ describe.skipIf(win32)('a pending reset', () => {
     await runMirrorSweep();
     expect(text()).toBe('version 3');
     expect(getDb(dbPath()).get('SELECT COUNT(*) AS n FROM messages WHERE session_id = ?', [sid])).toEqual({ n: 1 });
-    expect(pendingReset(getDb(dbPath()), job.abs)).toBeNull();
+    expect(pendingResets(getDb(dbPath()))).not.toContain(job.abs);
     rmSync(incomingPath(job.abs));
+  });
+
+  it('replaces the text under the same id, where an id is only a position', async () => {
+    const sid = randomUUID();
+    const job = stageMirror('resetter', `sessions/2026/09/06/rollout-2026-09-06T00-00-00-${sid}.jsonl`, codexRollout(sid, 'version 1'), {}, 'codex');
+    expect(await runPushIngest(job, deps())).toBe('ingested');
+    const rows = () => getDb(dbPath()).all('SELECT message_id, message_text FROM messages WHERE session_id = ? ORDER BY message_seq', [sid]);
+    const before = rows();
+    swap(job.abs, codexRollout(sid, 'version 2'));
+    await runMirrorSweep();
+    expect(rows()).toEqual(before.map((r) => ({ ...r, message_text: String(r['message_text']).replace('version 1', 'version 2') })));
+    expect(rows()).not.toEqual(before);
   });
 
   it('is not used up by a reader of the old file, before or after the swap', async () => {
     const { sid, job, text } = await stage('version 1');
     const beforeMark = read(job.abs);
     writeFileSync(incomingPath(job.abs), claudeEntry(sid, 0, 'version 2'));
-    markReset(getDb(dbPath()), job.abs, incomingPath(job.abs), null);
+    markReset(getDb(dbPath()), job.abs, incomingPath(job.abs));
     const store = (mirror: ReturnType<typeof read>) => insertMessages([], { mirror, provenance: provenance(sid, job.abs) });
     expect(() => store(beforeMark)).toThrow(/replaced while it was read/);
     const beforeSwap = read(job.abs);
     store(beforeSwap);
-    expect(pendingReset(getDb(dbPath()), job.abs)).not.toBeNull();
+    expect(pendingResets(getDb(dbPath()))).toContain(job.abs);
     renameSync(incomingPath(job.abs), job.abs);
     expect(() => store(beforeSwap)).toThrow(/replaced while it was read/);
     expect(text()).toBe('version 1');
@@ -530,7 +541,7 @@ describe.skipIf(win32)('a pending reset', () => {
     expect(text()).toBeUndefined();
   });
 
-  it('removes only what the old copy of the same file gave', async () => {
+  it('reads the other file of a session again', async () => {
     const { sid, job } = await stage('from the first file');
     const texts = () => getDb(dbPath()).all('SELECT message_text FROM messages WHERE session_id = ? ORDER BY message_id', [sid]).map((r) => r['message_text']);
     const other = stageMirror('resetter', `projects/-other/${sid}.jsonl`, claudeEntry(sid, 0, 'from the first file') + claudeEntry(sid, 1, 'from the second file'), {});
@@ -546,10 +557,17 @@ describe.skipIf(win32)('a pending reset', () => {
     expect(texts()).toEqual(['rewritten', 'rewritten too']);
   });
 
+  it('is refused when the new file cannot be identified', async () => {
+    const { job, text } = await stage('version 1');
+    expect(() => markReset(getDb(dbPath()), job.abs, `${job.abs}.missing`)).toThrow(/cannot identify/);
+    await runMirrorSweep();
+    expect(text()).toBe('version 1');
+  });
+
   it('never touches a session of another machine', async () => {
     const { sid, job, text } = await stage('of the first machine');
     const foreign = stageMirror('stranger', `projects/-w/${sid}.jsonl`, claudeEntry(sid, 0, 'of another machine'), {});
-    markReset(getDb(dbPath()), foreign.abs, foreign.abs, null);
+    markReset(getDb(dbPath()), foreign.abs, foreign.abs);
     getDb(dbPath()).run("INSERT INTO ingest_watermark (transcript_path, last_mtime, last_size, vendor) VALUES (?, 1, 1, 'claude')", [foreign.abs]);
     await repairMessages();
     // Also when the guard has asked before the other machine's session came.

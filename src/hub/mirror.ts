@@ -155,7 +155,7 @@ export interface AppendOptions {
   final: boolean;
   now: Date;
   /** Runs before a complete rewritten transcript takes the mirror's place. */
-  beforeSwap: (newFile: string, oldCopy: string | null) => void;
+  beforeSwap: (newFile: string) => void;
 }
 
 /**
@@ -191,11 +191,11 @@ export function appendMirrorBytes(abs: string, body: Buffer, opts: AppendOptions
   if (target === abs) return ok;
   if (!opts.final) return { ...ok, incoming: true };
   // The old copy gets a second name, so that the path is never without a file.
-  const oldCopy = existsSync(abs) ? supersededPath(abs, opts.now) : null;
-  if (oldCopy) {
+  if (existsSync(abs)) {
+    const oldCopy = supersededPath(abs, opts.now);
     try { linkSync(abs, oldCopy); } catch { copyFileSync(abs, oldCopy); }
   }
-  opts.beforeSwap(incoming, oldCopy);
+  opts.beforeSwap(incoming);
   renameSync(incoming, abs);
   return ok;
 }
