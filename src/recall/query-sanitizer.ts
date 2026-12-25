@@ -71,12 +71,10 @@ function getTotalMessages(): number {
   const now = Date.now();
   if (cachedTotal > 0 && now - cachedTotalTs < 60_000) return cachedTotal;
   try {
-    // HOT-only denominator: the fts5vocab numerator is derived from the
-    // filtered (hot-only) messages_fts index, so counting agent rows here
-    // would deflate every document frequency and skew the IDF filter.
-    const row = getDb(dbPath()).get(
-      `SELECT COUNT(*) as total FROM messages WHERE retrieval_class = 'hot'`,
-    );
+    // FTS5 keeps one docsize row per indexed (hot) message, so numerator and
+    // denominator come from the same index. Counting in `messages` instead
+    // reads every text: retrieval_class is stored behind it.
+    const row = getDb(dbPath()).get('SELECT COUNT(*) AS total FROM messages_fts_docsize');
     cachedTotal = row ? (row as Record<string, unknown>).total as number : 1;
     cachedTotalTs = now;
     return cachedTotal;
