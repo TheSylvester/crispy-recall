@@ -212,7 +212,7 @@ export function getDb(dbPath: string, opts?: GetDbOptions): RecallDb {
   currentDbPath = dbPath;
 
   try {
-    ensureSchema(db);
+    if (!isSchemaCurrent(db)) ensureSchema(db);
     ensureStemScratch(db);
   } catch (error) {
     // A retry must reopen and finish initialization, never reuse a partially
@@ -734,6 +734,35 @@ export const RETRIEVAL_SCHEMA_DDL = {
   `,
 } as const;
 
+/**
+ * Number of the schema that ensureSchema makes. Raise it with EVERY change of
+ * the DDL: a database that carries it is not touched again
+ * (test/integration/schema-version.test.ts guards this).
+ */
+export const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION_KEY = 'schema_version';
+
+/** SQLite's own counter. Every change of the schema raises it, whoever makes it. */
+function schemaCounter(db: RecallDb): number {
+  return (db.get('PRAGMA main.schema_version') as { schema_version: number }).schema_version;
+}
+
+/**
+ * True when ensureSchema made this schema complete and nobody changed it since.
+ * Reads only, so an open never waits for another writer once that is so. A later
+ * release only adds to the schema: its higher number is fine too.
+ */
+function isSchemaCurrent(db: RecallDb): boolean {
+  try {
+    const row = db.get('SELECT value FROM schema_meta WHERE key = ?', [SCHEMA_VERSION_KEY]) as { value: string } | undefined;
+    const [version, counter] = (row?.value ?? '').split(':').map(Number);
+    return version! >= SCHEMA_VERSION && counter === schemaCounter(db);
+  } catch (err) {
+    rethrowIfBusy(err);
+    return false; // no schema_meta: a new database
+  }
+}
+
 function ensureSchema(db: RecallDb): void {
   // One transaction: a crash between "CREATE TABLE messages" and the marker
   // write would otherwise make a half-initialized FRESH DB look like a
@@ -900,6 +929,7 @@ function ensureSchema(db: RecallDb): void {
       `);
     }
 
+    db.run('INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)', [SCHEMA_VERSION_KEY, `${SCHEMA_VERSION}:${schemaCounter(db)}`]);
     db.exec('COMMIT');
   } catch (e) {
     try { db.exec('ROLLBACK'); } catch { /* ignore */ }
