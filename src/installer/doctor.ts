@@ -10,7 +10,7 @@
 
 import { printGemini, type GeminiStatus } from './gemini.js';
 import type { TranscriptVendor } from '../recall/transcript-layout.js';
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, isAbsolute } from 'node:path';
 import Database from 'better-sqlite3';
 import { spawnSync } from 'node:child_process';
@@ -20,6 +20,7 @@ import { integrityCheck } from './repair.js';
 import { detectStatusline } from './statusline-suggest.js';
 import { isBindingLoadError, CODEX_REKEY_MIGRATION_KEY, LEGACY_CODEX_ID_SQL } from '../db.js';
 import { binDir, dbPath, logsDir, remoteRoot, statuslineScript } from '../paths.js';
+import { readTail } from '../read-tail.js';
 import { EMBED_VERSION } from '../recall/embed-config.js';
 import { META_RESIDUE_SQL } from '../recall/purge-meta.js';
 import { mirrorHostSummary, mirrorHosts } from '../hub/mirror.js';
@@ -407,28 +408,11 @@ export function readCollisionEvidence(): Omit<HubCollisionReport, never> {
 
   let lines: string[] = [];
   let truncated = false;
-  let fd: number | undefined;
   try {
-    fd = openSync(join(logsDir(), 'hub.log'), 'r');
-    const size = fstatSync(fd).size;
-    const want = Math.min(size, HUB_LOG_TAIL_BYTES);
-    const start = size - want;
-    truncated = start > 0;
-    const buf = Buffer.allocUnsafe(want);
-    let read = 0;
-    while (read < want) {
-      const n = readSync(fd, buf, read, want - read, start + read);
-      if (n <= 0) break;
-      read += n;
-    }
-    const window = buf.subarray(0, read).toString('utf-8').split('\n');
-    // A positioned read can land mid-line; the first element is then a
-    // fragment, so drop it rather than half-parse it.
-    if (truncated) window.shift();
-    lines = window.filter((l) => COLLISION_LINE.test(l));
-  } catch { /* no log yet */ } finally {
-    if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
-  }
+    const tail = readTail(join(logsDir(), 'hub.log'), HUB_LOG_TAIL_BYTES);
+    truncated = tail.truncated;
+    lines = tail.text.split('\n').filter((l) => COLLISION_LINE.test(l));
+  } catch { /* no log yet */ }
 
   return {
     refusedByHost,

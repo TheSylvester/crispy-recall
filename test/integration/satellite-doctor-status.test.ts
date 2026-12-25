@@ -22,14 +22,15 @@
  * CLAUDE_CONFIG_DIR: <tmp>/claude, CODEX_HOME: <tmp>/codex }`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { _setTestRoot } from '../../src/paths.js';
 import { runDoctor } from '../../src/installer/doctor.js';
 import { getStatus } from '../../src/installer/status.js';
 import { runUninstall } from '../../src/installer/uninstall.js';
+import { pushLockPath, pushLogPath, readPushLogSummary, runPush } from '../../src/satellite/push.js';
 import { startStubHub, type StubHub } from '../helpers/stub-hub.js';
 
 let sandbox: string;
@@ -54,11 +55,12 @@ function makeSatellite(): void {
   writeFileSync(join(recallHome, 'satellite-token'), `${hub.token}\n`, { mode: 0o600 });
 }
 
-function seedTranscript(cwd: string): void {
+function seedTranscript(cwd: string): { rel: string; abs: string } {
   const id = randomUUID();
   const dir = join(claudeDir, 'projects', '-tmp-doc');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, `${id}.jsonl`), `${JSON.stringify({ type: 'user', uuid: randomUUID(), sessionId: id, cwd, message: { role: 'user', content: 'x' } })}\n`);
+  return { rel: `projects/-tmp-doc/${id}.jsonl`, abs: join(dir, `${id}.jsonl`) };
 }
 
 /** Capture console.log while `fn` runs. */
@@ -160,6 +162,44 @@ describe('satellite doctor / status / uninstall', () => {
     writeFileSync(join(recallHome, 'logs', 'push.log'), `${lines}\n`);
     const { out } = await captured(() => runDoctor({ json: true }));
     expect((JSON.parse(out) as { failingFiles: string[] }).failingFiles).toEqual([rel]);
+  });
+
+  it('drops a failing file only when a run over all files found that file unchanged', async () => {
+    // The hub took the bytes and only the answer was lost.
+    const { rel, abs } = seedTranscript(sandbox);
+    hub.seed('claude', rel, readFileSync(abs));
+    const other = seedTranscript(sandbox);
+    hub.seed('claude', other.rel, readFileSync(other.abs));
+    const gone = 'projects/-tmp-doc/gone.jsonl'; // nobody offers it to the hub any more
+    const failed = (path: string) => [1, 2, 3].map((i) =>
+      `2026-09-0${i}T00:00:00.000Z push-failed host=sat-doctor vendor=claude path=${path} err=timeout\n`).join('');
+    writeFileSync(pushLogPath(), failed(rel) + failed(gone));
+    await runPush();
+    expect(readPushLogSummary().failingFiles).toEqual([rel, gone]);
+    await runPush({ full: true });
+    expect(readPushLogSummary().failingFiles).toEqual([gone]);
+    expect(readFileSync(pushLogPath(), 'utf8')).toMatch(new RegExp(`count=2\\n.* unchanged host=sat-doctor vendor=claude path=${rel} offset==size\\n.* count=1\\n$`));
+  });
+
+  it('reads the last push from the older log right after a rotation', () => {
+    writeFileSync(join(recallHome, 'logs', 'push.log.1'),
+      '2026-09-04T10:00:00.000Z unchanged host=sat-doctor vendor=claude count=7\n');
+    expect(getStatus()).toMatchObject({ lastPush: '2026-09-04T10:00:00.000Z' });
+    expect(readPushLogSummary()).toEqual({ lastPush: '2026-09-04T10:00:00.000Z', failingFiles: [] });
+  });
+
+  it('starts a new push log above 20 MB, but only the run that holds the lock', async () => {
+    seedTranscript(sandbox);
+    const line = '2026-09-04T10:00:00.000Z pushed host=sat-doctor vendor=claude path=projects/a/b.jsonl from=0 to=10\n';
+    writeFileSync(pushLogPath(), line.repeat(Math.ceil(21 * 1024 * 1024 / line.length)));
+    mkdirSync(dirname(pushLockPath()), { recursive: true });
+    writeFileSync(pushLockPath(), String(process.ppid)); // another live process
+    await runPush({ proceedWithoutLock: true });
+    expect(existsSync(`${pushLogPath()}.1`)).toBe(false);
+    rmSync(pushLockPath());
+    await runPush();
+    expect(statSync(`${pushLogPath()}.1`).size).toBeGreaterThan(21 * 1024 * 1024);
+    expect(readFileSync(pushLogPath(), 'utf8').split('\n').length).toBeLessThan(5);
   });
 
   it('warns when cleanupPeriodDays is below the floor', async () => {

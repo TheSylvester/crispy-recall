@@ -8,7 +8,7 @@
  */
 
 import { inspectGemini, printGemini, type GeminiStatus } from './gemini.js';
-import { existsSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { getDb } from '../db.js';
 import { dbPath, runDir } from '../paths.js';
@@ -16,8 +16,7 @@ import { getEmbeddingGapStats, getEmbedVersionStats } from '../recall/message-st
 import type { EmbedVersionStats } from '../recall/message-store.js';
 import { EMBED_VERSION } from '../recall/embed-config.js';
 import { readEmbedderConfig, readSatelliteConfig } from './config.js';
-import { summarizePushLog } from '../satellite/push.js';
-import { logsDir } from '../paths.js';
+import { readPushLogSummary } from '../satellite/push.js';
 import { readEmbedFailure, type EmbedFailure } from '../recall/embed-failures.js';
 
 /** What `recall status` prints on a satellite: everything resolvable LOCALLY,
@@ -57,17 +56,13 @@ export function getStatus(): StatusReport | SatelliteStatusReport {
   // must never have one (spec §3.1).
   const sat = readSatelliteConfig();
   if (sat) {
-    let lastPush: string | null = null;
-    try {
-      lastPush = summarizePushLog(readFileSync(join(logsDir(), 'push.log'), 'utf-8')).lastPush;
-    } catch { /* no pushes yet */ }
     return {
       mode: 'satellite',
       gemini: inspectGemini(),
       hubUrl: sat.hubUrl,
       host: sat.host,
       tokenPresent: sat.token !== null,
-      lastPush,
+      lastPush: readPushLogSummary().lastPush,
     };
   }
 

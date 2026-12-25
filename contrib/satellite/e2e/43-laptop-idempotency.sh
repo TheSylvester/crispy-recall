@@ -17,11 +17,17 @@
 # and the row-count equality are asserted over the frozen files that were NOT
 # appended, and an appended file only has to keep growing.
 #
-# Push.log formats, re-verified against src/satellite/push.ts at this head:
-#   :626  `<ISO> pushed host=<h> vendor=<v> path=<rel> from=<n> to=<n>`
-#   :530, :608  `<ISO> unchanged host=<h> vendor=<v> path=<rel> offset==size`
-#   :542/:554/:573/:587/:596/:615  `<ISO> push-failed host=<h> vendor=<v> path=<rel> err=…`
-#   :351/:470/:487/:502  `push-failed …` with NO `path=` (transport or manifest)
+# Push.log formats of src/satellite/push.ts:
+#   `<ISO> pushed host=<h> vendor=<v> path=<rel> from=<n> to=<n>`
+#   `<ISO> unchanged host=<h> vendor=<v> count=<n>`: every unchanged file of
+#      the run that has no line of its own
+#   `<ISO> unchanged host=<h> vendor=<v> path=<rel> offset==size`: only a file that
+#      a Stop hook named or the doctor called failing, or one found unchanged
+#      after a size conflict
+#   `<ISO> push-failed host=<h> vendor=<v> path=<rel> err=…`
+#   `push-failed …` with NO `path=` (transport or manifest)
+# A log above 20 MB is put aside as push.log.1 when a push starts: then the line
+# numbers below mean nothing, and the script says so.
 # The mirror path of a logged file is `$MROOT/<vendor>/<rel>`.
 source "$(dirname "$0")/lib.sh"
 set -u
@@ -48,11 +54,13 @@ step "laptop transcripts before run 1: $LOCAL0   push.log lines: $LOG0"
 step "run 1: recall push --full"
 lap "$P"'recall push --full' || fail "$NAME" "recall push --full exited nonzero (run 1)"
 LOG1=$(lap "wc -l < ~/.recall/logs/push.log")
-GAIN1=$((LOG1-LOG0))
+[ "$LOG1" -ge "$LOG0" ] || fail "$NAME" "push.log was put aside during run 1 — run this script again"
+# Transcripts that run 1 accounted for: one for each line with a path, and the counts.
+GAIN1=$(lap "tail -n +$((LOG0+1)) ~/.recall/logs/push.log" | awk '/ path=/{n++} match($0, / count=[0-9]+/){ if (/ unchanged /) n+=substr($0, RSTART+7, RLENGTH-7) } END{print n+0}')
 LOCAL1=$(laptop_count)
 MIRROR1=$(mirror_count)
-step "run 1: push.log +$GAIN1 lines; laptop $LOCAL0 → $LOCAL1 transcripts; hub mirror files $MIRROR1"
-[ "$GAIN1" -ge "$LOCAL0" ] || fail "$NAME" "push.log gained $GAIN1 lines for $LOCAL0 transcripts"
+step "run 1: push.log accounts for $GAIN1 transcripts; laptop $LOCAL0 → $LOCAL1 transcripts; hub mirror files $MIRROR1"
+[ "$GAIN1" -ge "$LOCAL0" ] || fail "$NAME" "push.log accounts for $GAIN1 of $LOCAL0 transcripts"
 # Lower bound only: the mirror is append-only and is never pruned when a laptop
 # transcript is deleted, so it may legitimately exceed the laptop's count.
 [ "$MIRROR1" -ge "$LOCAL0" ] || fail "$NAME" "the hub mirrors $MIRROR1 files, fewer than the $LOCAL0 the laptop held before run 1"
@@ -105,6 +113,7 @@ PY
 step "run 2: recall push --full"
 lap "$P"'recall push --full' || fail "$NAME" "recall push --full exited nonzero (run 2)"
 LOG2=$(lap "wc -l < ~/.recall/logs/push.log")
+[ "$LOG2" -ge "$LOG1" ] || fail "$NAME" "push.log was put aside during run 2 — run this script again"
 GAIN2=$((LOG2-LOG1))
 [ "$GAIN2" -ge 1 ] || fail "$NAME" "run 2 logged nothing"
 lap "tail -n $GAIN2 ~/.recall/logs/push.log" > "$WORK/run2"
@@ -124,6 +133,9 @@ bad=[]; new=[]; other=[]; unchanged=0; appended=[]; seen=[]; ahead=0
 for l in lines:
     v=re.search(r' vendor=(\S+)', l)
     p=re.search(r' path=(.+?)(?: (?:offset==size|from=|err=)|$)', l)
+    c=re.search(r' unchanged .* count=(\d+)', l)
+    if v and c:
+        unchanged += int(c.group(1)); continue
     if not v or not p:
         other.append(l); continue
     mp = "%s/%s/%s" % (root, v.group(1), p.group(1))
@@ -161,7 +173,7 @@ OTHERFAILED=$(awk '/^OTHERFAILED /{print $2}' "$WORK/verdict")
 AHEAD=$(awk '/^AHEAD /{print $2}' "$WORK/verdict")
 BAD=$(awk '/^BAD /{print $2}' "$WORK/verdict")
 step "run 2 over the frozen set: $UNCHANGED unchanged, $APPENDED strict appends ($AHEAD of them from an offset the live hook had already advanced), $BAD re-sending mirrored bytes; $NEWFILES line(s) for new transcripts; $OTHERFAILED path-less push-failed line(s)"
-[ "$BAD" = 0 ] || fail "$NAME" "$BAD run-2 line(s) re-sent bytes the hub already held; every frozen-set line must be 'offset==size' or a strict append"
+[ "$BAD" = 0 ] || fail "$NAME" "$BAD run-2 line(s) re-sent bytes the hub already held; every frozen-set line must be unchanged or a strict append"
 [ "$OTHERFAILED" = 0 ] || fail "$NAME" "run 2 logged $OTHERFAILED path-less push-failed line(s) (transport or manifest failure)"
 [ $((UNCHANGED+APPENDED)) -ge 1 ] || fail "$NAME" "run 2 accounted for no frozen-set file"
 # LC_ALL=C: a locale-aware `sort -u` treats two paths that collate equally as
@@ -173,13 +185,14 @@ awk '/^SEENPATH /{print substr($0, 10)}' "$WORK/verdict" | LC_ALL=C sort -u > "$
 
 # A frozen file can also GROW out of band: the laptop's Stop hook may deliver its
 # tail between the freeze and run 2, in which case run 2 finds nothing to send
-# and logs `offset==size` — yet its watermark and rows have moved. Identity is
-# not enough; re-scan the sizes and let the disk decide what was appended to.
+# and only counts the file as unchanged — yet its watermark and rows have moved.
+# Identity is not enough; re-scan the sizes and let the disk decide what was
+# appended to. The count must have room for the files that grew without a line.
 find "$MROOT" -name '*.jsonl' ! -name '*.superseded-*' -printf '%s|%p\0' 2>/dev/null > "$WORK/scan2.z"
 scan_list "$WORK/scan2.z" "$WORK/set2" "$WORK/sizes2" > /dev/null || fail "$NAME" "a mirror path cannot be handled by this script"
 SCANRC=0
 python3 - "$WORK/sizes1" "$WORK/sizes2" "$WORK/appended-log" "$WORK/seen" \
-         "$WORK/grown" "$WORK/appended" "$WORK/unaccounted" <<'PY' || SCANRC=$?
+         "$WORK/grown" "$WORK/appended" "$WORK/unaccounted" "$UNCHANGED" <<'PY' || SCANRC=$?
 import sys
 def load(f):
     d={}
@@ -206,16 +219,16 @@ print("    frozen files: %d grew on disk, %d in the log's append set, %d in the 
       % (len(grown), len(logapp), len(logapp | set(grown))))
 for p in shrank[:5]:   print("    %s shrank %d -> %d" % (p,a[p],b[p]))
 for p in vanished[:5]: print("    a frozen mirror file was superseded during the run: %s" % p)
-for p in unaccounted[:5]: print("    grew but run 2 logged no line for it: %s" % p)
+for p in unaccounted[:5]: print("    grew before run 2, which only counted it as unchanged: %s" % p)
 if vanished: sys.exit(2)
 if shrank: sys.exit(1)
-sys.exit(3 if unaccounted else 0)
+sys.exit(3 if len(unaccounted) > int(sys.argv[8]) else 0)
 PY
 case "$SCANRC" in
   0) ;;
   1) fail "$NAME" "a frozen mirror file shrank between the two runs";;
   2) fail "$NAME" "a frozen mirror file was superseded during the run (a reset push renamed it *.superseded-<ts>)";;
-  3) fail "$NAME" "$(wc -l < "$WORK/unaccounted") frozen mirror file(s) grew during the run and run 2 logged no line for them";;
+  3) fail "$NAME" "$(wc -l < "$WORK/unaccounted") frozen mirror file(s) grew during the run, more than run 2 found unchanged";;
   *) fail "$NAME" "the frozen-set re-scan failed (exit $SCANRC)";;
 esac
 step "APPENDED set: $(wc -l < "$WORK/appended-log") from the log, $(wc -l < "$WORK/grown") from the disk, $(wc -l < "$WORK/appended") in union"

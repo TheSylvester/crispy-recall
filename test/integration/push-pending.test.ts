@@ -234,20 +234,19 @@ describe('push-pending', () => {
     const { code } = await runPushBundle();
     expect(code).toBe(0);
     expect(appends()).toHaveLength(0);
-    expect(pushLog()).toMatch(/unchanged .*offset==size/);
+    expect(pushLog()).toMatch(/unchanged host=\S+ vendor=claude count=1\n/);
   });
 
-  it('a second run with no change appends nothing and reports unchanged on every line', async () => {
+  it('a second run with no change appends nothing and writes one line for all files of a vendor', async () => {
     claudeTranscript('-twice', '/tmp/proj');
+    claudeTranscript('-twice-more', '/tmp/proj');
     await runPushBundle();
     const after1 = appends().length;
     expect(after1).toBeGreaterThan(0);
     writeFileSync(join(recallHome, 'logs', 'push.log'), '');
     await runPushBundle();
     expect(appends()).toHaveLength(after1);
-    const lines = logLines();
-    expect(lines.length).toBeGreaterThan(0);
-    for (const l of lines) expect(l).toMatch(/unchanged .*offset==size/);
+    expect(logLines()).toEqual([expect.stringMatching(/ unchanged host=\S+ vendor=claude count=2$/)]);
   });
 
   it('appends only the new tail when the hub holds a prefix', async () => {

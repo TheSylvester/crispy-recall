@@ -39,11 +39,11 @@
 import { transcriptFiles } from '../recall/transcript-files.js';
 import { layouts, type TranscriptRoot } from '../recall/transcript-layout.js';
 import {
-  appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync,
-  statSync, unlinkSync, utimesSync, writeFileSync,
+  appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { logsDir, runDir } from '../paths.js';
+import { readTail } from '../read-tail.js';
 import { rootedTranscript, transcriptRoots } from '../recall/transcript-roots.js';
 import { deriveProjectKey } from '../recall/project-key.js';
 import { readSatelliteConfig } from '../installer/config.js';
@@ -179,6 +179,16 @@ function pushLog(line: string): void {
   } catch { /* logging must never throw */ }
 }
 
+const PUSH_LOG_MAX_BYTES = 20 * 1024 * 1024;
+
+/** Only under the push lock: of two renames the second one would replace the
+ *  full old log with a nearly empty one. */
+function rotatePushLog(): void {
+  try {
+    if (statSync(pushLogPath()).size > PUSH_LOG_MAX_BYTES) renameSync(pushLogPath(), `${pushLogPath()}.1`);
+  } catch { /* no log yet */ }
+}
+
 // ---------------------------------------------------------------------------
 // Enumeration
 // ---------------------------------------------------------------------------
@@ -311,6 +321,10 @@ interface Ctx {
   result: PushResult;
   namedHandled?: boolean;
   namedSkipReason?: string;
+  /** Unchanged files that wait for the count line. */
+  unchangedWithoutLine: number;
+  /** In a run over all files: those that the doctor reports as failing. They get a line of their own. */
+  failing: Set<string>;
 }
 
 const nowIso = () => new Date().toISOString();
@@ -375,6 +389,7 @@ export async function runPush(opts: PushOptions = {}): Promise<PushResult> {
     return result;
   }
   const stopHeartbeat = haveLock ? startLockHeartbeat() : () => {};
+  if (haveLock) rotatePushLog();
 
   // Stop has evidence that a concurrent sweep cannot supply. Without the
   // lock it may send that one file, never a recent or full manifest sweep.
@@ -386,6 +401,8 @@ export async function runPush(opts: PushOptions = {}): Promise<PushResult> {
     host: sat.host,
     deadline: Date.now() + (opts.budgetMs ?? (full ? FULL_RUN_BUDGET_MS : RUN_BUDGET_MS)),
     result,
+    unchangedWithoutLine: 0,
+    failing: new Set(),
   };
 
   let refused: RefusalReport | undefined;
@@ -394,6 +411,7 @@ export async function runPush(opts: PushOptions = {}): Promise<PushResult> {
     // Pass 2 only runs when the hub answered `fullSweepDue` on pass 1 (S15).
     for (let pass = 0; pass < 2; pass++) {
       let fullSweepDue = false;
+      if (sweepFull) ctx.failing = new Set(readPushLogSummary().failingFiles);
       for (const vr of vendorRoots()) {
         if (!budgetLeft(ctx)) break;
         const r = await pushVendor(ctx, vr, sweepFull, opts, namedOnly);
@@ -472,14 +490,21 @@ async function pushVendor(
   // outage longer than the 7-day window (S15).
   const batches = planManifestBatches(files, vr.vendor, full);
 
-  for (const batch of batches) {
-    if (!budgetLeft(ctx)) return out;
-    const r = await sendManifestBatch(ctx, vr, full, batch, opts);
-    if (r.fullSweepDue) out.fullSweepDue = true;
-    if (r.refused) out.refused = r.refused;
-    if (r.kind === 'fatal') { out.transportFailed = true; return out; }
+  const before = ctx.unchangedWithoutLine;
+  try {
+    for (const batch of batches) {
+      if (!budgetLeft(ctx)) return out;
+      const r = await sendManifestBatch(ctx, vr, full, batch, opts);
+      if (r.fullSweepDue) out.fullSweepDue = true;
+      if (r.refused) out.refused = r.refused;
+      if (r.kind === 'fatal') { out.transportFailed = true; return out; }
+    }
+    return out;
+  } finally {
+    // One line for all: a line per file made 43 MB an hour.
+    const count = ctx.unchangedWithoutLine - before;
+    if (count > 0) pushLog(`${nowIso()} unchanged host=${ctx.host} vendor=${vr.vendor} count=${count}`);
   }
-  return out;
 }
 
 type ManifestFile = { abs: string; rel: string; size: number; mtime: number; named: boolean };
@@ -672,7 +697,8 @@ async function pushFile(
   const sendEvidence = layouts[vr.vendor].evidence && local.named && !!(opts.hook || opts.cwd);
   if (!reset && offset >= size && !(sendEvidence && offset === size)) {
     ctx.result.unchanged++;
-    pushLog(`${nowIso()} unchanged host=${ctx.host} vendor=${vr.vendor} path=${local.rel} offset==size`);
+    if (!local.named && !ctx.failing.has(local.rel)) ctx.unchangedWithoutLine++;
+    else pushLog(`${nowIso()} unchanged host=${ctx.host} vendor=${vr.vendor} path=${local.rel} offset==size`);
     return;
   }
 
@@ -882,13 +908,15 @@ export interface PushLogSummary {
 /**
  * Parse `push.log` into what doctor reports.
  *
- * A run touches a given file at most once, so "failing three consecutive
- * runs" is exactly "the last three entries for this path are all
- * `push-failed`" — no run marker and no client-side state (the satellite is
- * stateless, D8).
+ * A run touches a given file at most once, so "its last three pushes failed" is
+ * exactly "the last three entries for this path are all `push-failed`" — no
+ * client-side state (the satellite is stateless, D8). The hub can have the bytes
+ * although the push failed: then the next (daily) run over all files finds the
+ * file unchanged and says so (Ctx.failing).
  */
 export function summarizePushLog(text: string): PushLogSummary {
-  const perPath = new Map<string, boolean[]>();
+  /** Files whose last entry is a failure, and how many failures in a row. */
+  const failing = new Map<string, number>();
   let lastPush: string | null = null;
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
@@ -896,25 +924,20 @@ export function summarizePushLog(text: string): PushLogSummary {
     const ok = /\spushed\s/.test(line) || /\sunchanged\s/.test(line);
     const bad = /\spush-failed\s/.test(line);
     if (ok && iso) lastPush = iso;
-    const m = /\spath=(\S+)/.exec(line);
-    if (!m || !m[1] || (!ok && !bad)) continue;
-    const arr = perPath.get(m[1]) ?? [];
-    arr.push(bad);
-    perPath.set(m[1], arr);
+    const path = /\spath=(\S+)/.exec(line)?.[1];
+    if (path && bad) {
+      failing.set(path, (failing.get(path) ?? 0) + 1);
+    } else if (path && ok) {
+      failing.delete(path);
+    }
   }
-  const failingFiles: string[] = [];
-  for (const [path, states] of perPath) {
-    const last3 = states.slice(-3);
-    if (last3.length === 3 && last3.every(Boolean)) failingFiles.push(path);
-  }
-  return { lastPush, failingFiles };
+  return { lastPush, failingFiles: [...failing].filter(([, failures]) => failures >= 3).map(([file]) => file) };
 }
 
-/** Read and summarize `~/.recall/logs/push.log`. */
+/** Read and summarize the end of `~/.recall/logs/push.log`, and of the one before it. */
 export function readPushLogSummary(): PushLogSummary {
-  try {
-    return summarizePushLog(readFileSync(pushLogPath(), 'utf-8'));
-  } catch {
-    return { lastPush: null, failingFiles: [] };
-  }
+  const read = (path: string) => { try { return readTail(path, PUSH_LOG_MAX_BYTES).text; } catch { return ''; } };
+  // This order: a log that is put aside between the two reads is read twice, not missed.
+  const present = read(pushLogPath());
+  return summarizePushLog(`${read(`${pushLogPath()}.1`)}\n${present}`);
 }
